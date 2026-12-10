@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -24,6 +25,9 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_LEASE_SECONDS: int = 600
+DEFAULT_BOARD: str = "main"
+ALL_BOARDS: str = "*"
+BOARD_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -35,6 +39,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     status        TEXT NOT NULL DEFAULT 'open'
                   CHECK (status IN ('open', 'claimed', 'done', 'abandoned')),
     priority      INTEGER NOT NULL DEFAULT 0,
+    board         TEXT NOT NULL DEFAULT 'main',
     created_by    TEXT NOT NULL,
     claimed_by    TEXT,
     lease_expires REAL,
@@ -50,6 +55,7 @@ CREATE TABLE IF NOT EXISTS posts (
     author     TEXT NOT NULL,
     kind       TEXT NOT NULL DEFAULT 'note',
     body       TEXT NOT NULL,
+    board      TEXT NOT NULL DEFAULT 'main',
     created_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS posts_task ON posts (task_id);
@@ -59,6 +65,26 @@ CREATE TABLE IF NOT EXISTS agents (
     last_read_id INTEGER NOT NULL DEFAULT 0,
     last_seen_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS boards (
+    name        TEXT PRIMARY KEY,
+    description TEXT NOT NULL DEFAULT '',
+    created_by  TEXT NOT NULL,
+    created_at  REAL NOT NULL
+);
+
+-- Inbox read cursor per (agent, board). agents.last_read_id is legacy.
+CREATE TABLE IF NOT EXISTS cursors (
+    agent        TEXT NOT NULL,
+    board        TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (agent, board)
+);
+"""
+
+BOARD_INDEXES: str = """
+CREATE INDEX IF NOT EXISTS tasks_board_status ON tasks (board, status);
+CREATE INDEX IF NOT EXISTS posts_board ON posts (board, id);
 """
 
 
@@ -75,6 +101,7 @@ class Task:
     paths: list[str]
     status: str
     priority: int
+    board: str
     created_by: str
     claimed_by: str | None
     lease_expires: float | None
@@ -94,6 +121,7 @@ class Post:
     author: str
     kind: str
     body: str
+    board: str
     created_at: float
 
     def to_dict(self) -> dict[str, Any]:
@@ -141,6 +169,15 @@ def paths_overlap(a: str, b: str) -> bool:
     return False
 
 
+def validate_board_name(name: str) -> str:
+    if not BOARD_NAME_RE.match(name):
+        raise BoardError(
+            f"invalid board name {name!r}: use lowercase letters, digits, '-' "
+            "or '_', starting with a letter or digit (max 64 chars)"
+        )
+    return name
+
+
 def overlapping_paths(mine: list[str], theirs: list[str]) -> list[str]:
     return sorted({t for t in theirs for m in mine if paths_overlap(m, t)})
 
@@ -163,9 +200,37 @@ class Board:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate()
 
     def close(self) -> None:
         self._conn.close()
+
+    def _columns(self, table: str) -> set[str]:
+        return {r["name"] for r in self._conn.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate(self) -> None:
+        """Bring a pre-multiboard DB file up to date; idempotent."""
+        with self._tx() as conn:
+            if "board" not in self._columns("tasks"):
+                conn.execute(
+                    "ALTER TABLE tasks ADD COLUMN board TEXT NOT NULL DEFAULT 'main'"
+                )
+            if "board" not in self._columns("posts"):
+                conn.execute(
+                    "ALTER TABLE posts ADD COLUMN board TEXT NOT NULL DEFAULT 'main'"
+                )
+                # Carry the old single-board inbox cursors over to 'main'.
+                conn.execute(
+                    "INSERT OR IGNORE INTO cursors (agent, board, last_read_id) "
+                    "SELECT name, 'main', last_read_id FROM agents"
+                )
+            for stmt in BOARD_INDEXES.strip().splitlines():
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR IGNORE INTO boards (name, description, created_by, "
+                "created_at) VALUES (?, '', 'board', ?)",
+                (DEFAULT_BOARD, self._now()),
+            )
 
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
@@ -184,7 +249,7 @@ class Board:
     def _expire_leases(self, conn: sqlite3.Connection) -> None:
         now = self._now()
         expired = conn.execute(
-            "SELECT id, claimed_by FROM tasks "
+            "SELECT id, claimed_by, board FROM tasks "
             "WHERE status = 'claimed' AND lease_expires < ?",
             (now,),
         ).fetchall()
@@ -194,10 +259,13 @@ class Board:
                 "lease_expires = NULL, updated_at = ? WHERE id = ?",
                 (now, row["id"]),
             )
-            conn.execute(
-                "INSERT INTO posts (task_id, author, kind, body, created_at) "
-                "VALUES (?, 'board', 'lapsed', ?, ?)",
-                (row["id"], f"lease held by {row['claimed_by']} lapsed", now),
+            self._add_post(
+                conn,
+                row["id"],
+                "board",
+                "lapsed",
+                f"lease held by {row['claimed_by']} lapsed",
+                row["board"],
             )
 
     def _touch_agent(self, conn: sqlite3.Connection, agent: str) -> None:
@@ -222,6 +290,7 @@ class Board:
             paths=json.loads(row["paths"]),
             status=row["status"],
             priority=row["priority"],
+            board=row["board"],
             created_by=row["created_by"],
             claimed_by=row["claimed_by"],
             lease_expires=lease,
@@ -237,6 +306,14 @@ class Board:
             raise BoardError(f"task {task_id} does not exist")
         return self._task(row)
 
+    def _board_exists(self, conn: sqlite3.Connection, name: str) -> bool:
+        row = conn.execute("SELECT 1 FROM boards WHERE name = ?", (name,)).fetchone()
+        return row is not None
+
+    def _require_board(self, conn: sqlite3.Connection, name: str) -> None:
+        if not self._board_exists(conn, name):
+            raise BoardError(f"no board named {name!r}; create it with create_board")
+
     def _add_post(
         self,
         conn: sqlite3.Connection,
@@ -244,11 +321,12 @@ class Board:
         author: str,
         kind: str,
         body: str,
+        board: str,
     ) -> int:
         cur = conn.execute(
-            "INSERT INTO posts (task_id, author, kind, body, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (task_id, author, kind, body, self._now()),
+            "INSERT INTO posts (task_id, author, kind, body, board, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (task_id, author, kind, body, board, self._now()),
         )
         return _rowid(cur)
 
@@ -261,10 +339,15 @@ class Board:
         return expires
 
     def _live_overlaps(
-        self, conn: sqlite3.Connection, paths: list[str], exclude_id: int | None
+        self,
+        conn: sqlite3.Connection,
+        paths: list[str],
+        exclude_id: int | None,
+        board: str,
     ) -> list[dict[str, Any]]:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE status IN ('open', 'claimed')"
+            "SELECT * FROM tasks WHERE board = ? AND status IN ('open', 'claimed')",
+            (board,),
         ).fetchall()
         hits: list[dict[str, Any]] = []
         for row in rows:
@@ -288,6 +371,41 @@ class Board:
 
     # ---- public API -------------------------------------------------------
 
+    def create_board(
+        self, name: str, created_by: str, description: str = ""
+    ) -> dict[str, Any]:
+        validate_board_name(name)
+        with self._tx() as conn:
+            self._touch_agent(conn, created_by)
+            if self._board_exists(conn, name):
+                raise BoardError(f"board {name!r} already exists")
+            now = self._now()
+            conn.execute(
+                "INSERT INTO boards (name, description, created_by, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (name, description, created_by, now),
+            )
+        return {
+            "name": name,
+            "description": description,
+            "created_by": created_by,
+            "created_at": now,
+        }
+
+    def list_boards(self) -> list[dict[str, Any]]:
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            rows = conn.execute(
+                "SELECT b.name, b.description, b.created_at, "
+                "COALESCE(SUM(t.status = 'open'), 0) AS open, "
+                "COALESCE(SUM(t.status = 'claimed'), 0) AS claimed, "
+                "COALESCE(SUM(t.status = 'done'), 0) AS done, "
+                "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned "
+                "FROM boards b LEFT JOIN tasks t ON t.board = b.name "
+                "GROUP BY b.name ORDER BY b.name"
+            ).fetchall()
+        return [dict(r) for r in rows]
+
     def post_task(
         self,
         author: str,
@@ -296,32 +414,38 @@ class Board:
         paths: list[str] | None = None,
         specs: list[str] | None = None,
         priority: int = 0,
+        board: str = DEFAULT_BOARD,
     ) -> dict[str, Any]:
         paths = [_norm(p) for p in (paths or []) if _norm(p)]
         specs = specs or []
         with self._tx() as conn:
+            self._require_board(conn, board)
             self._expire_leases(conn)
             self._touch_agent(conn, author)
             now = self._now()
             cur = conn.execute(
-                "INSERT INTO tasks (title, body, specs, paths, priority, created_by, "
-                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO tasks (title, body, specs, paths, priority, board, "
+                "created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     title,
                     body,
                     json.dumps(specs),
                     json.dumps(paths),
                     priority,
+                    board,
                     author,
                     now,
                     now,
                 ),
             )
             task_id = _rowid(cur)
-            self._add_post(conn, task_id, author, "task", f"posted task: {title}")
+            self._add_post(
+                conn, task_id, author, "task", f"posted task: {title}", board
+            )
             return {
                 "task": self._get(conn, task_id).to_dict(),
-                "overlapping_tasks": self._live_overlaps(conn, paths, task_id),
+                "overlapping_tasks": self._live_overlaps(conn, paths, task_id, board),
             }
 
     def list_tasks(
@@ -329,22 +453,30 @@ class Board:
         status: str | None = None,
         path: str | None = None,
         limit: int = 50,
+        board: str | None = DEFAULT_BOARD,
     ) -> list[dict[str, Any]]:
+        """List tasks on one board; ``board=None`` (or ``"*"``) lists all."""
+        where: list[str] = []
+        params: list[Any] = []
+        if board is not None and board != ALL_BOARDS:
+            where.append("board = ?")
+            params.append(board)
+        if status:
+            where.append("status = ?")
+            params.append(status)
+            order = "priority DESC, id"
+        else:
+            order = (
+                "CASE status WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, "
+                "priority DESC, id"
+            )
+        clause = f"WHERE {' AND '.join(where)} " if where else ""
         with self._tx() as conn:
             self._expire_leases(conn)
-            if status:
-                rows = conn.execute(
-                    "SELECT * FROM tasks WHERE status = ? "
-                    "ORDER BY priority DESC, id LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM tasks ORDER BY "
-                    "CASE status WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, "
-                    "priority DESC, id LIMIT ?",
-                    (limit,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT * FROM tasks {clause}ORDER BY {order} LIMIT ?",
+                (*params, limit),
+            ).fetchall()
         tasks = [self._task(r) for r in rows]
         if path:
             tasks = [t for t in tasks if overlapping_paths([path], t.paths)]
@@ -363,11 +495,14 @@ class Board:
         }
 
     def check_paths(
-        self, paths: list[str], exclude_task_id: int | None = None
+        self,
+        paths: list[str],
+        exclude_task_id: int | None = None,
+        board: str = DEFAULT_BOARD,
     ) -> list[dict[str, Any]]:
         with self._tx() as conn:
             self._expire_leases(conn)
-            return self._live_overlaps(conn, paths, exclude_task_id)
+            return self._live_overlaps(conn, paths, exclude_task_id, board)
 
     def claim(self, agent: str, task_id: int) -> dict[str, Any]:
         with self._tx() as conn:
@@ -387,55 +522,72 @@ class Board:
                 "lease_expires = ?, updated_at = ? WHERE id = ?",
                 (agent, now + self.lease_seconds, now, task_id),
             )
-            self._add_post(conn, task_id, agent, "claim", f"{agent} claimed task")
+            self._add_post(
+                conn, task_id, agent, "claim", f"{agent} claimed task", task.board
+            )
             task = self._get(conn, task_id)
             return {
                 "task": task.to_dict(),
                 "lease_seconds": self.lease_seconds,
-                "overlapping_tasks": self._live_overlaps(conn, task.paths, task_id),
+                "overlapping_tasks": self._live_overlaps(
+                    conn, task.paths, task_id, task.board
+                ),
             }
 
     def claim_next(
-        self, agent: str, avoid_overlaps: bool = True
+        self, agent: str, avoid_overlaps: bool = True, board: str = DEFAULT_BOARD
     ) -> dict[str, Any] | None:
-        """Claim the highest-priority open task, preferring ones that don't
-        overlap with tasks other agents have claimed."""
+        """Claim the board's highest-priority open task, preferring ones that
+        don't overlap with tasks other agents have claimed on that board."""
         with self._tx() as conn:
+            self._require_board(conn, board)
             self._expire_leases(conn)
             rows = conn.execute(
-                "SELECT * FROM tasks WHERE status = 'open' ORDER BY priority DESC, id"
+                "SELECT * FROM tasks WHERE board = ? AND status = 'open' "
+                "ORDER BY priority DESC, id",
+                (board,),
             ).fetchall()
             candidates = [self._task(r) for r in rows]
             chosen: Task | None = None
             for task in candidates:
                 busy = [
                     o
-                    for o in self._live_overlaps(conn, task.paths, task.id)
+                    for o in self._live_overlaps(conn, task.paths, task.id, board)
                     if o["status"] == "claimed" and o["claimed_by"] != agent
                 ]
                 if not busy or not avoid_overlaps:
                     chosen = task
                     break
-            if chosen is None and candidates and not avoid_overlaps:
-                chosen = candidates[0]
         if chosen is None:
             return None
         return self.claim(agent, chosen.id)
 
     def post(
-        self, agent: str, body: str, task_id: int | None = None, kind: str = "note"
+        self,
+        agent: str,
+        body: str,
+        task_id: int | None = None,
+        kind: str = "note",
+        board: str = DEFAULT_BOARD,
     ) -> dict[str, Any]:
-        """Post a message. Posting on a task you hold renews the lease."""
+        """Post a message. Posting on a task you hold renews the lease.
+
+        With a task_id the post goes to that task's board, whatever ``board``
+        says.
+        """
         with self._tx() as conn:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
             renewed: float | None = None
             if task_id is not None:
                 task = self._get(conn, task_id)
+                board = task.board
                 if task.status == "claimed" and task.claimed_by == agent:
                     renewed = self._renew(conn, task_id)
-            post_id = self._add_post(conn, task_id, agent, kind, body)
-        result: dict[str, Any] = {"post_id": post_id}
+            else:
+                self._require_board(conn, board)
+            post_id = self._add_post(conn, task_id, agent, kind, body, board)
+        result: dict[str, Any] = {"post_id": post_id, "board": board}
         if renewed is not None:
             result["lease_expires_in_s"] = self.lease_seconds
         elif task_id is not None:
@@ -472,7 +624,7 @@ class Board:
                 "result = ?, updated_at = ? WHERE id = ?",
                 (status, agent if status == "done" else None, text, now, task_id),
             )
-            self._add_post(conn, task_id, agent, kind, text)
+            self._add_post(conn, task_id, agent, kind, text, task.board)
             return self._get(conn, task_id).to_dict()
 
     def complete(self, agent: str, task_id: int, result: str) -> dict[str, Any]:
@@ -490,53 +642,69 @@ class Board:
                 "lease_expires = NULL, updated_at = ? WHERE id = ?",
                 (self._now(), task_id),
             )
-            self._add_post(conn, task_id, agent, "release", reason)
+            self._add_post(conn, task_id, agent, "release", reason, task.board)
             return self._get(conn, task_id).to_dict()
 
     def abandon(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
         return self._finish(agent, task_id, "abandoned", "abandon", reason)
 
-    def unread(self, agent: str, limit: int = 50) -> list[dict[str, Any]]:
-        """Posts by others since this agent last read; advances the cursor.
+    def unread(
+        self, agent: str, limit: int = 50, board: str = DEFAULT_BOARD
+    ) -> list[dict[str, Any]]:
+        """Posts by others on ``board`` since this agent last read that board;
+        advances the agent's cursor for that board only.
 
-        Includes posts on any task, so agents hear about neighbours' work.
+        Includes posts on any task in the board, so agents hear about
+        neighbours' work.
         """
         with self._tx() as conn:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
-            cursor = conn.execute(
-                "SELECT last_read_id FROM agents WHERE name = ?", (agent,)
-            ).fetchone()["last_read_id"]
+            row = conn.execute(
+                "SELECT last_read_id FROM cursors WHERE agent = ? AND board = ?",
+                (agent, board),
+            ).fetchone()
+            cursor: int = row["last_read_id"] if row else 0
             rows = conn.execute(
-                "SELECT * FROM posts WHERE id > ? AND author != ? ORDER BY id LIMIT ?",
-                (cursor, agent, limit),
+                "SELECT * FROM posts WHERE board = ? AND id > ? AND author != ? "
+                "ORDER BY id LIMIT ?",
+                (board, cursor, agent, limit),
             ).fetchall()
             if len(rows) < limit:
                 new_cursor = conn.execute(
-                    "SELECT COALESCE(MAX(id), 0) FROM posts"
+                    "SELECT COALESCE(MAX(id), 0) FROM posts WHERE board = ?",
+                    (board,),
                 ).fetchone()[0]
             else:
                 new_cursor = rows[-1]["id"]
             conn.execute(
-                "UPDATE agents SET last_read_id = ? WHERE name = ?",
-                (new_cursor, agent),
+                "INSERT INTO cursors (agent, board, last_read_id) VALUES (?, ?, ?) "
+                "ON CONFLICT (agent, board) DO UPDATE "
+                "SET last_read_id = excluded.last_read_id",
+                (agent, board, max(cursor, new_cursor)),
             )
         return [Post(**dict(r)).to_dict() for r in rows]
 
     def feed(
-        self, task_id: int | None = None, since_id: int = 0, limit: int = 50
+        self,
+        task_id: int | None = None,
+        since_id: int = 0,
+        limit: int = 50,
+        board: str | None = None,
     ) -> list[dict[str, Any]]:
-        if task_id is None:
-            rows = self._conn.execute(
-                "SELECT * FROM posts WHERE id > ? ORDER BY id DESC LIMIT ?",
-                (since_id, limit),
-            ).fetchall()
-        else:
-            rows = self._conn.execute(
-                "SELECT * FROM posts WHERE task_id = ? AND id > ? "
-                "ORDER BY id DESC LIMIT ?",
-                (task_id, since_id, limit),
-            ).fetchall()
+        """Recent posts, oldest first; ``board=None`` (or ``"*"``) means all."""
+        where: list[str] = ["id > ?"]
+        params: list[Any] = [since_id]
+        if task_id is not None:
+            where.append("task_id = ?")
+            params.append(task_id)
+        if board is not None and board != ALL_BOARDS:
+            where.append("board = ?")
+            params.append(board)
+        rows = self._conn.execute(
+            f"SELECT * FROM posts WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
         return [Post(**dict(r)).to_dict() for r in reversed(rows)]
 
     def agents(self) -> list[dict[str, Any]]:
