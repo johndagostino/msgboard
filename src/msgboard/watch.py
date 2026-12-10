@@ -1,0 +1,349 @@
+"""Live terminal dashboard for a msgboard database.
+
+Opens the database read-only and reads it with plain SQL rather than the
+Board class, so watching a live board can never migrate its schema under a
+running server. Columns and tables added by newer versions (boards, keys,
+dependencies) are used when present and skipped when not.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import sqlite3
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from rich import box
+from rich.console import Console, Group, RenderableType
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+STATUS_ORDER: dict[str, int] = {"claimed": 0, "open": 1, "done": 2, "abandoned": 3}
+AUTHOR_COLORS: list[str] = [
+    "cyan",
+    "magenta",
+    "green",
+    "yellow",
+    "blue",
+    "bright_red",
+    "bright_cyan",
+    "bright_magenta",
+]
+
+
+@dataclass
+class TaskView:
+    id: int
+    board: str
+    title: str
+    status: str
+    key: str | None
+    claimed_by: str | None
+    lease_remaining_s: int | None
+    blocked_by: list[int] = field(default_factory=list)
+    paths: list[str] = field(default_factory=list)
+
+    @property
+    def ready(self) -> bool:
+        return self.status == "open" and not self.blocked_by
+
+    @property
+    def sort_key(self) -> tuple[int, int, int]:
+        blocked = 1 if self.status == "open" and self.blocked_by else 0
+        return (STATUS_ORDER.get(self.status, 9), blocked, self.id)
+
+
+@dataclass
+class BoardView:
+    name: str
+    description: str
+    tasks: list[TaskView]
+
+
+@dataclass
+class Snapshot:
+    taken_at: float
+    boards: list[BoardView]
+    posts: list[dict[str, Any]]
+    agents: list[dict[str, Any]]
+
+
+def connect_readonly(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    if not path.exists():
+        raise FileNotFoundError(f"no board database at {path}")
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _tables(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    return {r["name"] for r in rows}
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+
+
+def snapshot(
+    conn: sqlite3.Connection,
+    board: str | None = None,
+    post_limit: int = 15,
+    hide_done: bool = False,
+    now: float | None = None,
+) -> Snapshot:
+    now = time.time() if now is None else now
+    tables = _tables(conn)
+    task_cols = _columns(conn, "tasks")
+    post_cols = _columns(conn, "posts")
+    has_board = "board" in task_cols
+
+    descriptions: dict[str, str] = {}
+    if "boards" in tables:
+        for r in conn.execute("SELECT name, description FROM boards ORDER BY name"):
+            descriptions[r["name"]] = r["description"]
+
+    blocked: dict[int, list[int]] = {}
+    if "task_deps" in tables:
+        for r in conn.execute(
+            "SELECT d.task_id, d.depends_on_id FROM task_deps d "
+            "JOIN tasks t ON t.id = d.depends_on_id WHERE t.status != 'done' "
+            "ORDER BY d.depends_on_id"
+        ):
+            blocked.setdefault(r["task_id"], []).append(r["depends_on_id"])
+
+    tasks: list[TaskView] = []
+    for r in conn.execute("SELECT * FROM tasks"):
+        lease = r["lease_expires"]
+        remaining = (
+            max(0, int(lease - now))
+            if lease is not None and r["status"] == "claimed"
+            else None
+        )
+        tasks.append(
+            TaskView(
+                id=r["id"],
+                board=r["board"] if has_board else "main",
+                title=r["title"],
+                status=r["status"],
+                key=r["key"] if "key" in task_cols else None,
+                claimed_by=r["claimed_by"],
+                lease_remaining_s=remaining,
+                blocked_by=blocked.get(r["id"], []),
+                paths=_json_list(r["paths"]),
+            )
+        )
+
+    names = sorted(set(descriptions) | {t.board for t in tasks}) or ["main"]
+    if board is not None:
+        names = [n for n in names if n == board]
+    else:
+        busy = {t.board for t in tasks}
+        names = [n for n in names if n in busy] or names
+    boards = [
+        BoardView(
+            name=n,
+            description=descriptions.get(n, ""),
+            tasks=sorted(
+                (
+                    t
+                    for t in tasks
+                    if t.board == n and not (hide_done and t.status == "done")
+                ),
+                key=lambda t: t.sort_key,
+            ),
+        )
+        for n in names
+    ]
+
+    where = ""
+    params: tuple[Any, ...] = ()
+    if board is not None and "board" in post_cols:
+        where, params = "WHERE board = ? ", (board,)
+    posts = [
+        dict(r)
+        for r in conn.execute(
+            f"SELECT * FROM posts {where}ORDER BY id DESC LIMIT ?",
+            (*params, post_limit),
+        )
+    ]
+
+    holding: dict[str, list[int]] = {}
+    for t in tasks:
+        if t.status == "claimed" and t.claimed_by:
+            holding.setdefault(t.claimed_by, []).append(t.id)
+    agents = [
+        {
+            "name": r["name"],
+            "last_seen_s_ago": max(0, int(now - r["last_seen_at"])),
+            "holding": holding.get(r["name"], []),
+        }
+        for r in conn.execute("SELECT * FROM agents ORDER BY last_seen_at DESC")
+    ]
+    return Snapshot(taken_at=now, boards=boards, posts=posts, agents=agents)
+
+
+def _json_list(raw: str | None) -> list[str]:
+    try:
+        value = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def author_style(name: str) -> str:
+    if name == "board":
+        return "dim italic"
+    return AUTHOR_COLORS[zlib.crc32(name.encode()) % len(AUTHOR_COLORS)]
+
+
+def _status_cell(t: TaskView) -> Text:
+    if t.status == "claimed":
+        return Text("● claimed", style="bold yellow")
+    if t.status == "open" and t.blocked_by:
+        return Text("◌ blocked", style="red")
+    if t.status == "open":
+        return Text("○ ready", style="bold green")
+    if t.status == "done":
+        return Text("✓ done", style="dim green")
+    return Text("✗ abandoned", style="dim red")
+
+
+def _lease_cell(t: TaskView) -> Text:
+    if t.lease_remaining_s is None:
+        return Text("")
+    s = t.lease_remaining_s
+    style = "red" if s < 60 else "yellow" if s < 180 else "green"
+    return Text(f"{s // 60}:{s % 60:02d}", style=style)
+
+
+def _who_cell(t: TaskView) -> Text:
+    if t.status == "open" and t.blocked_by:
+        return Text("waits on " + ", ".join(f"#{i}" for i in t.blocked_by), "red")
+    if t.claimed_by:
+        return Text(t.claimed_by, style=author_style(t.claimed_by))
+    return Text("")
+
+
+def render_board(view: BoardView) -> Panel:
+    table = Table(box=box.SIMPLE_HEAD, expand=True, pad_edge=False)
+    table.add_column("#", justify="right", style="bold", width=4)
+    table.add_column("status", width=11)
+    table.add_column("agent / waiting on", width=22, overflow="ellipsis")
+    table.add_column("lease", justify="right", width=6)
+    table.add_column("task", ratio=1, overflow="ellipsis", no_wrap=True)
+    for t in view.tasks:
+        title = Text()
+        if t.key:
+            title.append(f"{t.key} ", style="bold cyan")
+        title.append(t.title, style="dim" if t.status in ("done", "abandoned") else "")
+        table.add_row(str(t.id), _status_cell(t), _who_cell(t), _lease_cell(t), title)
+    if not view.tasks:
+        table.add_row("", Text("(no tasks)", style="dim"), "", "", "")
+    counts: dict[str, int] = {}
+    for t in view.tasks:
+        label = "blocked" if t.status == "open" and t.blocked_by else t.status
+        counts[label] = counts.get(label, 0) + 1
+    summary = "  ".join(f"{k} {v}" for k, v in sorted(counts.items()))
+    desc = f" [dim]{view.description}[/]" if view.description else ""
+    return Panel(
+        table,
+        title=f"[bold]{view.name}[/]{desc}",
+        subtitle=f"[dim]{summary}[/]" if summary else None,
+        border_style="blue",
+    )
+
+
+def render_posts(posts: list[dict[str, Any]]) -> Panel:
+    table = Table.grid(padding=(0, 1), expand=True)
+    table.add_column(style="dim", no_wrap=True)
+    table.add_column(no_wrap=True)
+    table.add_column(no_wrap=True)
+    table.add_column(ratio=1, overflow="ellipsis", no_wrap=True)
+    for p in reversed(posts):
+        ts = dt.datetime.fromtimestamp(p["created_at"]).strftime("%H:%M:%S")
+        where = f"#{p['task_id']}" if p["task_id"] else p.get("board", "board")
+        kind = p.get("kind", "note")
+        body = Text(p["body"].replace("\n", " "))
+        if kind != "note":
+            body = Text.assemble((f"[{kind}] ", "bold"), body)
+        table.add_row(
+            ts, Text(where, "bold"), Text(p["author"], author_style(p["author"])), body
+        )
+    return Panel(table, title="recent posts", border_style="magenta")
+
+
+def render_agents(agents: list[dict[str, Any]]) -> Panel:
+    table = Table.grid(padding=(0, 1))
+    table.add_column(no_wrap=True)
+    table.add_column(no_wrap=True)
+    table.add_column(no_wrap=True, style="dim")
+    for a in agents:
+        holding = ", ".join(f"#{i}" for i in a["holding"]) or "-"
+        seen = a["last_seen_s_ago"]
+        name_style = author_style(a["name"]) if seen < 300 else "dim"
+        table.add_row(Text(a["name"], name_style), holding, f"{seen}s ago")
+    return Panel(table, title="agents", border_style="green")
+
+
+def render(snap: Snapshot, db_path: str) -> RenderableType:
+    stamp = dt.datetime.fromtimestamp(snap.taken_at).strftime("%H:%M:%S")
+    header = Text.assemble(
+        ("msgboard ", "bold"),
+        (db_path, "dim"),
+        "  ",
+        (stamp, "dim"),
+        "  ",
+        ("ctrl-c to quit", "dim italic"),
+    )
+    footer = Table.grid(expand=True, padding=(0, 1))
+    footer.add_column(ratio=1)
+    footer.add_column(ratio=3)
+    footer.add_row(render_agents(snap.agents), render_posts(snap.posts))
+    return Group(header, *(render_board(b) for b in snap.boards), footer)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        prog="msgboard-watch", description="Live dashboard for a msgboard database."
+    )
+    parser.add_argument("--db", default=os.environ.get("MSGBOARD_DB", "msgboard.db"))
+    parser.add_argument("--board", help="only this board")
+    parser.add_argument("--interval", type=float, default=1.0)
+    parser.add_argument("--posts", type=int, default=15, help="recent posts shown")
+    parser.add_argument("--hide-done", action="store_true")
+    parser.add_argument("--once", action="store_true", help="print one frame, exit")
+    args = parser.parse_args()
+
+    try:
+        conn = connect_readonly(args.db)
+    except FileNotFoundError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    def frame() -> RenderableType:
+        try:
+            snap = snapshot(conn, args.board, args.posts, args.hide_done)
+        except sqlite3.OperationalError as exc:
+            return Text(f"waiting for database: {exc}", style="yellow")
+        return render(snap, args.db)
+
+    console = Console()
+    if args.once:
+        console.print(frame())
+        return
+    with Live(frame(), console=console, screen=True, auto_refresh=False) as live:
+        try:
+            while True:
+                time.sleep(args.interval)
+                live.update(frame(), refresh=True)
+        except KeyboardInterrupt:
+            pass

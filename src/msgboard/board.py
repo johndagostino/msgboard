@@ -28,6 +28,10 @@ DEFAULT_LEASE_SECONDS: int = 600
 DEFAULT_BOARD: str = "main"
 ALL_BOARDS: str = "*"
 BOARD_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+TASK_KEY_RE: re.Pattern[str] = BOARD_NAME_RE
+PLAN_FIELDS: frozenset[str] = frozenset(
+    {"title", "body", "paths", "specs", "priority", "key", "depends_on"}
+)
 
 SCHEMA: str = """
 CREATE TABLE IF NOT EXISTS tasks (
@@ -40,6 +44,7 @@ CREATE TABLE IF NOT EXISTS tasks (
                   CHECK (status IN ('open', 'claimed', 'done', 'abandoned')),
     priority      INTEGER NOT NULL DEFAULT 0,
     board         TEXT NOT NULL DEFAULT 'main',
+    key           TEXT,
     created_by    TEXT NOT NULL,
     claimed_by    TEXT,
     lease_expires REAL,
@@ -80,11 +85,20 @@ CREATE TABLE IF NOT EXISTS cursors (
     last_read_id INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (agent, board)
 );
+
+-- Edges of the dependency graph; both ends are on the same board.
+CREATE TABLE IF NOT EXISTS task_deps (
+    task_id       INTEGER NOT NULL REFERENCES tasks (id),
+    depends_on_id INTEGER NOT NULL REFERENCES tasks (id),
+    PRIMARY KEY (task_id, depends_on_id)
+);
+CREATE INDEX IF NOT EXISTS task_deps_upstream ON task_deps (depends_on_id);
 """
 
 BOARD_INDEXES: str = """
 CREATE INDEX IF NOT EXISTS tasks_board_status ON tasks (board, status);
 CREATE INDEX IF NOT EXISTS posts_board ON posts (board, id);
+CREATE UNIQUE INDEX IF NOT EXISTS tasks_board_key ON tasks (board, key) WHERE key IS NOT NULL;
 """
 
 
@@ -109,6 +123,11 @@ class Task:
     created_at: float
     updated_at: float
     lease_remaining_s: int | None = field(default=None)
+    key: str | None = field(default=None)
+    depends_on: list[int] = field(default_factory=list)
+    dependents: list[int] = field(default_factory=list)
+    blocked_by: list[dict[str, Any]] = field(default_factory=list)
+    ready: bool = field(default=False)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -178,6 +197,15 @@ def validate_board_name(name: str) -> str:
     return name
 
 
+def validate_task_key(key: str) -> str:
+    if not isinstance(key, str) or not TASK_KEY_RE.match(key):
+        raise BoardError(
+            f"invalid task key {key!r}: use lowercase letters, digits, '-' "
+            "or '_', starting with a letter or digit (max 64 chars)"
+        )
+    return key
+
+
 def overlapping_paths(mine: list[str], theirs: list[str]) -> list[str]:
     return sorted({t for t in theirs for m in mine if paths_overlap(m, t)})
 
@@ -224,6 +252,8 @@ class Board:
                     "INSERT OR IGNORE INTO cursors (agent, board, last_read_id) "
                     "SELECT name, 'main', last_read_id FROM agents"
                 )
+            if "key" not in self._columns("tasks"):
+                conn.execute("ALTER TABLE tasks ADD COLUMN key TEXT")
             for stmt in BOARD_INDEXES.strip().splitlines():
                 conn.execute(stmt)
             conn.execute(
@@ -282,6 +312,25 @@ class Board:
             if lease is not None and row["status"] == "claimed"
             else None
         )
+        deps = self._conn.execute(
+            "SELECT t.id, t.key, t.title, t.status FROM task_deps d "
+            "JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ? "
+            "ORDER BY t.id",
+            (row["id"],),
+        ).fetchall()
+        dependents = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT task_id FROM task_deps WHERE depends_on_id = ? "
+                "ORDER BY task_id",
+                (row["id"],),
+            )
+        ]
+        blocked_by = [
+            {"id": d["id"], "key": d["key"], "title": d["title"], "status": d["status"]}
+            for d in deps
+            if d["status"] != "done"
+        ]
         return Task(
             id=row["id"],
             title=row["title"],
@@ -298,6 +347,11 @@ class Board:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             lease_remaining_s=remaining,
+            key=row["key"],
+            depends_on=[d["id"] for d in deps],
+            dependents=dependents,
+            blocked_by=blocked_by,
+            ready=row["status"] == "open" and not blocked_by,
         )
 
     def _get(self, conn: sqlite3.Connection, task_id: int) -> Task:
@@ -369,6 +423,148 @@ class Board:
         hits.sort(key=lambda h: (h["status"] != "claimed", -len(h["shared_paths"])))
         return hits
 
+    def _resolve_ref(
+        self, conn: sqlite3.Connection, ref: int | str, board: str
+    ) -> sqlite3.Row:
+        """A dependency reference: an id, a string of digits, or a key on
+        ``board``."""
+        if isinstance(ref, bool) or not isinstance(ref, (int, str)):
+            raise BoardError(f"invalid dependency reference {ref!r}")
+        if isinstance(ref, int) or ref.isdigit():
+            row = conn.execute(
+                "SELECT id, board FROM tasks WHERE id = ?", (int(ref),)
+            ).fetchone()
+            if row is None:
+                raise BoardError(f"dependency #{ref} does not exist")
+            if row["board"] != board:
+                raise BoardError(
+                    f"dependency #{ref} is on board {row['board']!r}, not "
+                    f"{board!r}; dependencies must be on the same board"
+                )
+            return row
+        row = conn.execute(
+            "SELECT id, board FROM tasks WHERE board = ? AND key = ?", (board, ref)
+        ).fetchone()
+        if row is None:
+            raise BoardError(f"no task with key {ref!r} on board {board!r}")
+        return row
+
+    def _insert_task(
+        self,
+        conn: sqlite3.Connection,
+        author: str,
+        board: str,
+        title: str,
+        body: str,
+        paths: list[str],
+        specs: list[str],
+        priority: int,
+        key: str | None,
+    ) -> int:
+        if key is not None:
+            validate_task_key(key)
+            clash = conn.execute(
+                "SELECT id FROM tasks WHERE board = ? AND key = ?", (board, key)
+            ).fetchone()
+            if clash is not None:
+                raise BoardError(
+                    f"key {key!r} is already used by task #{clash['id']} on "
+                    f"board {board!r}"
+                )
+        now = self._now()
+        cur = conn.execute(
+            "INSERT INTO tasks (title, body, specs, paths, priority, board, key, "
+            "created_by, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                title,
+                body,
+                json.dumps(specs),
+                json.dumps(paths),
+                priority,
+                board,
+                key,
+                author,
+                now,
+                now,
+            ),
+        )
+        task_id = _rowid(cur)
+        self._add_post(conn, task_id, author, "task", f"posted task: {title}", board)
+        return task_id
+
+    def _add_deps(
+        self,
+        conn: sqlite3.Connection,
+        task_id: int,
+        refs: list[int | str],
+        board: str,
+    ) -> None:
+        for ref in refs:
+            dep = self._resolve_ref(conn, ref, board)
+            conn.execute(
+                "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) "
+                "VALUES (?, ?)",
+                (task_id, dep["id"]),
+            )
+
+    def _check_cycles(self, conn: sqlite3.Connection, new_ids: list[int]) -> None:
+        """Reject cycles among newly posted tasks.
+
+        Existing tasks never depend on new ones, so any cycle runs entirely
+        through ``new_ids``.
+        """
+        new = set(new_ids)
+        edges: dict[int, list[int]] = {i: [] for i in new_ids}
+        for task_id in new_ids:
+            for (dep,) in conn.execute(
+                "SELECT depends_on_id FROM task_deps WHERE task_id = ? "
+                "ORDER BY depends_on_id",
+                (task_id,),
+            ):
+                if dep in new:
+                    edges[task_id].append(dep)
+        state: dict[int, int] = {}  # 1 = on the DFS stack, 2 = finished
+        stack: list[int] = []
+
+        def visit(node: int) -> list[int] | None:
+            state[node] = 1
+            stack.append(node)
+            for nxt in edges[node]:
+                if state.get(nxt) == 1:
+                    return stack[stack.index(nxt) :] + [nxt]
+                if nxt not in state:
+                    found = visit(nxt)
+                    if found:
+                        return found
+            stack.pop()
+            state[node] = 2
+            return None
+
+        for start in new_ids:
+            if start in state:
+                continue
+            cycle = visit(start)
+            if cycle:
+                names: list[str] = []
+                for node in cycle:
+                    key = conn.execute(
+                        "SELECT key FROM tasks WHERE id = ?", (node,)
+                    ).fetchone()["key"]
+                    names.append(key or f"#{node}")
+                raise BoardError(f"dependency cycle: {' -> '.join(names)}")
+
+    def _dependencies(
+        self, conn: sqlite3.Connection, task_id: int
+    ) -> list[dict[str, Any]]:
+        rows = conn.execute(
+            "SELECT t.id, t.key, t.title, t.status, t.result FROM task_deps d "
+            "JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ? "
+            "ORDER BY t.id",
+            (task_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     # ---- public API -------------------------------------------------------
 
     def create_board(
@@ -415,6 +611,8 @@ class Board:
         specs: list[str] | None = None,
         priority: int = 0,
         board: str = DEFAULT_BOARD,
+        key: str | None = None,
+        depends_on: list[int | str] | None = None,
     ) -> dict[str, Any]:
         paths = [_norm(p) for p in (paths or []) if _norm(p)]
         specs = specs or []
@@ -422,31 +620,61 @@ class Board:
             self._require_board(conn, board)
             self._expire_leases(conn)
             self._touch_agent(conn, author)
-            now = self._now()
-            cur = conn.execute(
-                "INSERT INTO tasks (title, body, specs, paths, priority, board, "
-                "created_by, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    title,
-                    body,
-                    json.dumps(specs),
-                    json.dumps(paths),
-                    priority,
-                    board,
-                    author,
-                    now,
-                    now,
-                ),
+            task_id = self._insert_task(
+                conn, author, board, title, body, paths, specs, priority, key
             )
-            task_id = _rowid(cur)
-            self._add_post(
-                conn, task_id, author, "task", f"posted task: {title}", board
-            )
+            self._add_deps(conn, task_id, depends_on or [], board)
+            self._check_cycles(conn, [task_id])
             return {
                 "task": self._get(conn, task_id).to_dict(),
                 "overlapping_tasks": self._live_overlaps(conn, paths, task_id, board),
             }
+
+    def post_plan(
+        self, author: str, tasks: list[dict[str, Any]], board: str = DEFAULT_BOARD
+    ) -> dict[str, Any]:
+        """Post several tasks at once, all or nothing.
+
+        ``depends_on`` may name keys of other tasks in the plan (forward
+        references allowed) or existing tasks on the board.
+        """
+        if not tasks:
+            raise BoardError("a plan needs at least one task")
+        with self._tx() as conn:
+            self._require_board(conn, board)
+            self._expire_leases(conn)
+            self._touch_agent(conn, author)
+            ids: list[int] = []
+            for n, spec in enumerate(tasks):
+                if not isinstance(spec, dict):
+                    raise BoardError(f"plan task {n} is not an object")
+                unknown = set(spec) - PLAN_FIELDS
+                if unknown:
+                    raise BoardError(
+                        f"plan task {n} has unknown fields {sorted(unknown)}; "
+                        f"allowed: {sorted(PLAN_FIELDS)}"
+                    )
+                title = spec.get("title")
+                if not isinstance(title, str) or not title.strip():
+                    raise BoardError(f"plan task {n} needs a title")
+                paths = [_norm(p) for p in (spec.get("paths") or []) if _norm(p)]
+                ids.append(
+                    self._insert_task(
+                        conn,
+                        author,
+                        board,
+                        title,
+                        spec.get("body") or "",
+                        paths,
+                        list(spec.get("specs") or []),
+                        int(spec.get("priority") or 0),
+                        spec.get("key"),
+                    )
+                )
+            for task_id, spec in zip(ids, tasks, strict=True):
+                self._add_deps(conn, task_id, spec.get("depends_on") or [], board)
+            self._check_cycles(conn, ids)
+            return {"tasks": [self._get(conn, i).to_dict() for i in ids]}
 
     def list_tasks(
         self,
@@ -504,7 +732,7 @@ class Board:
             self._expire_leases(conn)
             return self._live_overlaps(conn, paths, exclude_task_id, board)
 
-    def claim(self, agent: str, task_id: int) -> dict[str, Any]:
+    def claim(self, agent: str, task_id: int, force: bool = False) -> dict[str, Any]:
         with self._tx() as conn:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
@@ -516,19 +744,28 @@ class Board:
                     f"task {task_id} is claimed by {task.claimed_by} "
                     f"(lease {task.lease_remaining_s}s left)"
                 )
+            blockers = ", ".join(f"#{b['id']}" for b in task.blocked_by)
+            held = task.status == "claimed" and task.claimed_by == agent
+            if blockers and not force and not held:
+                raise BoardError(
+                    f"task {task_id} is blocked by {blockers}; "
+                    "pass force=True to claim anyway"
+                )
+            note = f"{agent} claimed task"
+            if blockers and force:
+                note += f" (forced past unfinished dependencies {blockers})"
             now = self._now()
             conn.execute(
                 "UPDATE tasks SET status = 'claimed', claimed_by = ?, "
                 "lease_expires = ?, updated_at = ? WHERE id = ?",
                 (agent, now + self.lease_seconds, now, task_id),
             )
-            self._add_post(
-                conn, task_id, agent, "claim", f"{agent} claimed task", task.board
-            )
+            self._add_post(conn, task_id, agent, "claim", note, task.board)
             task = self._get(conn, task_id)
             return {
                 "task": task.to_dict(),
                 "lease_seconds": self.lease_seconds,
+                "dependencies": self._dependencies(conn, task_id),
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
@@ -550,6 +787,8 @@ class Board:
             candidates = [self._task(r) for r in rows]
             chosen: Task | None = None
             for task in candidates:
+                if not task.ready:
+                    continue
                 busy = [
                     o
                     for o in self._live_overlaps(conn, task.paths, task.id, board)
@@ -625,6 +864,33 @@ class Board:
                 (status, agent if status == "done" else None, text, now, task_id),
             )
             self._add_post(conn, task_id, agent, kind, text, task.board)
+            label = task.key or task.title
+            for dep_id in task.dependents:
+                if status == "done":
+                    still = self._get(conn, dep_id).blocked_by
+                    tail = (
+                        " - still blocked by " + ", ".join(f"#{b['id']}" for b in still)
+                        if still
+                        else " - now ready"
+                    )
+                    self._add_post(
+                        conn,
+                        dep_id,
+                        "board",
+                        "unblocked",
+                        f"dependency #{task_id} ({label}) done: {text}{tail}",
+                        task.board,
+                    )
+                else:
+                    self._add_post(
+                        conn,
+                        dep_id,
+                        "board",
+                        "blocked",
+                        f"dependency #{task_id} ({label}) abandoned: {text} "
+                        "- needs a decision",
+                        task.board,
+                    )
             return self._get(conn, task_id).to_dict()
 
     def complete(self, agent: str, task_id: int, result: str) -> dict[str, Any]:

@@ -24,7 +24,15 @@ def _task_line(t: dict[str, Any]) -> str:
         else ""
     )
     paths = ", ".join(t["paths"]) or "-"
-    return f"#{t['id']:<4} {t['status']:<9}{who}  {t['title']}  [{paths}]"
+    key: str = f" ({t['key']})" if t.get("key") else ""
+    deps: str = ""
+    if t["status"] == "open":
+        blocked: list[dict[str, Any]] = t.get("blocked_by") or []
+        if blocked:
+            deps = "  blocked by " + ",".join(f"#{d['id']}" for d in blocked)
+        else:
+            deps = "  ready"
+    return f"#{t['id']:<4} {t['status']:<9}{who}  {t['title']}{key}{deps}  [{paths}]"
 
 
 def _show(b: Board, feed: int, board: str | None = None) -> None:

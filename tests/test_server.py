@@ -154,3 +154,95 @@ def test_instructions_mention_boards() -> None:
     assert "board" in text
     assert "create_board" in text
     assert "list_boards" in text
+
+
+@pytest.mark.anyio
+async def test_post_plan_forward_refs_blocking_and_force_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert "post_plan" in names
+
+        planned = await client.call_tool(
+            "post_plan",
+            {
+                "agent": "lead",
+                "tasks": [
+                    {"title": "server", "key": "server", "depends_on": ["core"]},
+                    {"title": "core", "key": "core", "priority": 1},
+                ],
+            },
+        )
+        server_task, core_task = planned.structured_content["tasks"]
+        assert server_task["key"] == "server"
+        assert server_task["depends_on"] == [core_task["id"]]
+        assert server_task["ready"] is False
+        assert [b["id"] for b in server_task["blocked_by"]] == [core_task["id"]]
+        assert core_task["dependents"] == [server_task["id"]]
+        assert core_task["ready"] is True
+
+        bad = await client.call_tool(
+            "post_plan",
+            {"agent": "lead", "tasks": [{"title": "x", "depends_on": ["nope"]}]},
+        )
+        assert "error" in bad.structured_content
+
+        first = await client.call_tool("claim_next_task", {"agent": "w1"})
+        assert first.structured_content["task"]["id"] == core_task["id"]
+        nothing = await client.call_tool("claim_next_task", {"agent": "w2"})
+        assert nothing.structured_content["task"] is None
+
+        refused = await client.call_tool(
+            "claim_task", {"agent": "w2", "task_id": server_task["id"]}
+        )
+        assert "blocked" in refused.structured_content["error"]
+
+        forced = await client.call_tool(
+            "claim_task",
+            {"agent": "w2", "task_id": server_task["id"], "force": True},
+        )
+        content = forced.structured_content
+        assert content["task"]["claimed_by"] == "w2"
+        assert [d["id"] for d in content["dependencies"]] == [core_task["id"]]
+
+
+@pytest.mark.anyio
+async def test_completing_dependency_notifies_dependent_claimer() -> None:
+    async with Client(server.mcp) as client:
+        core = (
+            await client.call_tool(
+                "post_task", {"agent": "lead", "title": "core", "key": "core"}
+            )
+        ).structured_content["task"]
+        dependent = (
+            await client.call_tool(
+                "post_task",
+                {"agent": "lead", "title": "server", "depends_on": ["core"]},
+            )
+        ).structured_content["task"]
+        assert dependent["depends_on"] == [core["id"]]
+
+        await client.call_tool("claim_task", {"agent": "w1", "task_id": core["id"]})
+        await client.call_tool(
+            "claim_task",
+            {"agent": "w2", "task_id": dependent["id"], "force": True},
+        )
+        await client.call_tool("read_inbox", {"agent": "w2"})
+
+        await client.call_tool(
+            "complete_task",
+            {"agent": "w1", "task_id": core["id"], "result": "API in place"},
+        )
+        inbox = (
+            await client.call_tool("read_inbox", {"agent": "w2"})
+        ).structured_content["inbox"]
+        unblocked = [p for p in inbox if p["kind"] == "unblocked"]
+        assert len(unblocked) == 1
+        assert unblocked[0]["task_id"] == dependent["id"]
+        assert "API in place" in unblocked[0]["body"]
+        assert "still blocked" not in unblocked[0]["body"]
+
+
+def test_instructions_mention_dependencies() -> None:
+    text = server.INSTRUCTIONS
+    for word in ("key", "depends_on", "post_plan", "force", "ready"):
+        assert word in text

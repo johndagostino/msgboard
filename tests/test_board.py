@@ -366,3 +366,260 @@ def test_opening_legacy_db_migrates_to_main(tmp_path: Path, clock: Clock) -> Non
     assert again.unread("bob") == []
     assert again.list_tasks()[0]["title"] == "legacy"
     again.close()
+
+
+# ---- dependencies -----------------------------------------------------------
+
+
+def test_task_keys_are_unique_per_board(board: Board) -> None:
+    board.create_board("ops", "lead")
+    board.post_task("lead", "a", key="core")
+    board.post_task("lead", "a on ops", key="core", board="ops")
+
+    with pytest.raises(BoardError, match="already used"):
+        board.post_task("lead", "dup", key="core")
+
+
+@pytest.mark.parametrize("key", ["Core", "-x", "has space", "a" * 65, ""])
+def test_invalid_task_key_is_rejected(board: Board, key: str) -> None:
+    with pytest.raises(BoardError, match="invalid task key"):
+        board.post_task("lead", "x", key=key)
+    assert board.list_tasks() == []
+
+
+def test_depends_on_by_key_id_and_digit_string(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b")["task"]
+    c = board.post_task("lead", "c")["task"]
+
+    t = board.post_task("lead", "d", depends_on=["a", b["id"], str(c["id"])])["task"]
+
+    assert t["depends_on"] == [a["id"], b["id"], c["id"]]
+    assert board.get_task(a["id"])["task"]["dependents"] == [t["id"]]
+
+
+def test_unknown_or_cross_board_dependency_is_rejected(board: Board) -> None:
+    board.create_board("ops", "lead")
+    other = board.post_task("lead", "o", key="o", board="ops")["task"]
+
+    with pytest.raises(BoardError, match="no task with key"):
+        board.post_task("lead", "x", depends_on=["missing"])
+    with pytest.raises(BoardError, match="does not exist"):
+        board.post_task("lead", "x", depends_on=[999])
+    with pytest.raises(BoardError, match="same board"):
+        board.post_task("lead", "x", depends_on=[other["id"]])
+    with pytest.raises(BoardError, match="no task with key"):
+        board.post_task("lead", "x", depends_on=["o"])
+    assert board.list_tasks() == []
+
+
+def test_blocked_and_ready_fields(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", depends_on=["a"])["task"]
+
+    assert a["ready"] is True and a["blocked_by"] == []
+    assert b["ready"] is False
+    assert b["status"] == "open"
+    assert b["blocked_by"] == [
+        {"id": a["id"], "key": "a", "title": "a", "status": "open"}
+    ]
+    listed = {t["id"]: t for t in board.list_tasks()}
+    assert listed[a["id"]]["dependents"] == [b["id"]]
+
+    board.claim("alice", a["id"])
+    board.complete("alice", a["id"], "shipped")
+
+    b_now = board.get_task(b["id"])["task"]
+    assert b_now["ready"] is True and b_now["blocked_by"] == []
+    claimed = board.get_task(a["id"])["task"]
+    assert claimed["ready"] is False
+
+
+def test_claim_next_skips_blocked_tasks(board: Board) -> None:
+    board.post_task("lead", "a", key="a", priority=1)
+    blocked = board.post_task("lead", "hi-pri", priority=9, depends_on=["a"])["task"]
+
+    first = board.claim_next("alice")
+    assert first is not None and first["task"]["title"] == "a"
+    assert board.claim_next("bob") is None
+
+    board.complete("alice", first["task"]["id"], "done")
+    nxt = board.claim_next("bob")
+    assert nxt is not None and nxt["task"]["id"] == blocked["id"]
+
+
+def test_claim_refuses_blocked_task_unless_forced(board: Board) -> None:
+    a = board.post_task("lead", "a")["task"]
+    b = board.post_task("lead", "b")["task"]
+    c = board.post_task("lead", "c", depends_on=[a["id"], b["id"]])["task"]
+
+    with pytest.raises(
+        BoardError,
+        match=rf"task {c['id']} is blocked by #{a['id']}, #{b['id']}; pass force",
+    ):
+        board.claim("alice", c["id"])
+
+    res = board.claim("alice", c["id"], force=True)
+    assert res["task"]["status"] == "claimed"
+    claim_post = board.get_task(c["id"])["posts"][-1]
+    assert claim_post["kind"] == "claim" and "forced" in claim_post["body"]
+
+
+def test_claim_response_carries_dependency_results(board: Board) -> None:
+    a = board.post_task("lead", "a", key="api")["task"]
+    b = board.post_task("lead", "b")["task"]
+    c = board.post_task("lead", "c", depends_on=["api", b["id"]])["task"]
+    board.claim("alice", a["id"])
+    board.complete("alice", a["id"], "API ready: Board.foo()")
+
+    res = board.claim("bob", c["id"], force=True)
+
+    assert res["dependencies"] == [
+        {
+            "id": a["id"],
+            "key": "api",
+            "title": "a",
+            "status": "done",
+            "result": "API ready: Board.foo()",
+        },
+        {"id": b["id"], "key": None, "title": "b", "status": "open", "result": None},
+    ]
+    assert board.claim("carol", b["id"])["dependencies"] == []
+
+
+def test_complete_posts_unblocked_on_dependents(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b title")["task"]
+    only_a = board.post_task("lead", "x", depends_on=["a"])["task"]
+    both = board.post_task("lead", "y", depends_on=["a", b["id"]])["task"]
+    board.claim("alice", a["id"])
+
+    board.complete("alice", a["id"], "merged")
+
+    ready_post = board.get_task(only_a["id"])["posts"][-1]
+    assert ready_post["author"] == "board"
+    assert ready_post["kind"] == "unblocked"
+    assert ready_post["body"] == f"dependency #{a['id']} (a) done: merged - now ready"
+    blocked_post = board.get_task(both["id"])["posts"][-1]
+    assert blocked_post["body"] == (
+        f"dependency #{a['id']} (a) done: merged - still blocked by #{b['id']}"
+    )
+    board.claim("alice", b["id"])
+    board.complete("alice", b["id"], "ok")
+    assert board.get_task(both["id"])["posts"][-1]["body"] == (
+        f"dependency #{b['id']} (b title) done: ok - now ready"
+    )
+    # Dependents hear about it through their inbox too.
+    assert any(p["kind"] == "unblocked" for p in board.unread("bob"))
+
+
+def test_abandon_posts_blocked_and_keeps_dependents_blocked(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", depends_on=["a"])["task"]
+    board.claim("alice", a["id"])
+
+    board.abandon("alice", a["id"], "wrong approach")
+
+    post = board.get_task(b["id"])["posts"][-1]
+    assert post["author"] == "board" and post["kind"] == "blocked"
+    assert post["body"] == (
+        f"dependency #{a['id']} (a) abandoned: wrong approach - needs a decision"
+    )
+    task = board.get_task(b["id"])["task"]
+    assert task["ready"] is False
+    assert task["blocked_by"][0]["status"] == "abandoned"
+    assert board.claim_next("bob") is None
+
+
+def test_release_has_no_dependency_effects(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", depends_on=["a"])["task"]
+    board.claim("alice", a["id"])
+    board.release("alice", a["id"], "later")
+
+    assert [p["kind"] for p in board.get_task(b["id"])["posts"]] == ["task"]
+
+
+def test_post_plan_with_forward_refs(board: Board) -> None:
+    existing = board.post_task("lead", "base", key="base")["task"]
+
+    res = board.post_plan(
+        "lead",
+        [
+            {"title": "cli", "key": "cli", "depends_on": ["core"]},
+            {"title": "core", "key": "core", "depends_on": ["base"], "priority": 5},
+            {"title": "docs", "depends_on": ["cli", "core"], "paths": ["./README.md"]},
+        ],
+    )
+
+    cli, core, docs = res["tasks"]
+    assert [t["title"] for t in res["tasks"]] == ["cli", "core", "docs"]
+    assert core["depends_on"] == [existing["id"]]
+    assert core["priority"] == 5
+    assert cli["depends_on"] == [core["id"]]
+    assert docs["depends_on"] == sorted([cli["id"], core["id"]])
+    assert docs["paths"] == ["README.md"]
+    assert board.get_task(core["id"])["task"]["dependents"] == sorted(
+        [cli["id"], docs["id"]]
+    )
+
+
+def test_post_plan_rejects_cycles_naming_keys(board: Board) -> None:
+    with pytest.raises(BoardError, match="cycle") as err:
+        board.post_plan(
+            "lead",
+            [
+                {"title": "a", "key": "a", "depends_on": ["b"]},
+                {"title": "b", "key": "b", "depends_on": ["c"]},
+                {"title": "c", "key": "c", "depends_on": ["a"]},
+            ],
+        )
+    assert all(k in str(err.value) for k in ("a", "b", "c"))
+    with pytest.raises(BoardError, match="cycle"):
+        board.post_task("lead", "self", key="self", depends_on=["self"])
+    assert board.list_tasks() == []
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        [{"title": "a", "key": "a"}, {"title": "b", "depends_on": ["nope"]}],
+        [{"title": "a", "key": "a"}, {"title": "b", "key": "a"}],
+        [{"title": "a", "key": "a"}, {"title": "b", "key": "BAD"}],
+        [{"title": "a"}, {"body": "no title"}],
+        [{"title": "a", "deps": ["x"]}],
+        [],
+    ],
+)
+def test_post_plan_is_all_or_nothing(
+    board: Board, plan: list[dict[str, object]]
+) -> None:
+    with pytest.raises(BoardError):
+        board.post_plan("lead", plan)  # type: ignore[arg-type]
+    assert board.list_tasks() == []
+    assert board.feed() == []
+
+
+def test_opening_pre_deps_db_migrates(tmp_path: Path, clock: Clock) -> None:
+    db = tmp_path / "pre_deps.db"
+    conn = sqlite3.connect(db)
+    conn.executescript(LEGACY_SCHEMA)
+    conn.close()
+    # Open once with the multiboard-era schema in place but no key/task_deps.
+    conn = sqlite3.connect(db)
+    conn.execute("ALTER TABLE tasks ADD COLUMN board TEXT NOT NULL DEFAULT 'main'")
+    conn.commit()
+    conn.close()
+
+    b = Board(db, clock=clock)
+    old = b.get_task(1)["task"]
+    assert old["key"] is None and old["depends_on"] == [] and old["ready"] is True
+    new = b.post_task("lead", "new", key="new", depends_on=[1])["task"]
+    assert new["blocked_by"][0]["id"] == 1
+    with pytest.raises(BoardError, match="already used"):
+        b.post_task("lead", "dup", key="new")
+    b.close()
+
+    again = Board(db, clock=clock)
+    assert again.get_task(new["id"])["task"]["depends_on"] == [1]
+    again.close()

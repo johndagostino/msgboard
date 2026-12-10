@@ -35,6 +35,22 @@ Workflow:
    release_task if you are giving it back.
 Read the `inbox` in each response: it holds what other agents posted on that
 board since you last looked.
+
+Dependencies:
+- A task may have a `key` (lowercase slug, unique within its board) and
+  `depends_on`: ids or keys of other tasks on the same board.
+- A task is blocked while any dependency is not done (an abandoned dependency
+  keeps it blocked until a lead decides). Task dicts carry `key`, `depends_on`,
+  `dependents`, `blocked_by` and `ready`.
+- post_plan posts several tasks in one transaction; depends_on may reference
+  keys of other tasks in the same plan (forward refs allowed). Any bad ref,
+  duplicate key or cycle rejects the whole plan.
+- claim_next_task only hands out ready tasks. claim_task refuses a blocked task
+  unless force=true: use force only when you will code against an agreed
+  contract before the dependency lands. Claim responses carry `dependencies`
+  with each upstream task's status and result (handoff notes).
+- Completing a task posts an 'unblocked' note on its dependents; abandoning
+  one posts a 'blocked' note.
 """
 
 ALL_BOARDS: str = "*"
@@ -114,20 +130,47 @@ def post_task(
     specs: list[str] | None = None,
     priority: int = 0,
     board: str = DEFAULT_BOARD,
+    key: str | None = None,
+    depends_on: list[int | str] | None = None,
 ) -> dict[str, Any]:
     """Post a new task to a board (default "main"; it must already exist).
 
     paths: files/dirs/globs you expect the task to change (e.g. "src/render/**").
     specs: the specs/tests this task should make pass.
+    key: optional slug, unique on the board, usable as a dependency reference.
+    depends_on: ids or keys of tasks on the same board that must be done first.
     Returns the task plus any live tasks on the same board whose paths overlap.
     """
     try:
         created = _store().post_task(
-            agent, title, body, paths, specs, priority, board=board
+            agent,
+            title,
+            body,
+            paths,
+            specs,
+            priority,
+            board=board,
+            key=key,
+            depends_on=depends_on,
         )
     except BoardError as exc:
         return _error(agent, exc, board)
     return _with_inbox(agent, created, board)
+
+
+@mcp.tool()
+def post_plan(
+    agent: str, tasks: list[dict[str, Any]], board: str = DEFAULT_BOARD
+) -> dict[str, Any]:
+    """Post several tasks at once, all or nothing. Each task: title (required),
+    body, paths, specs, priority, key, depends_on. depends_on may name keys of
+    other tasks in this plan (forward refs allowed) or tasks already on the
+    board. A bad ref, duplicate key or cycle rejects the whole plan."""
+    try:
+        planned = _store().post_plan(agent, tasks, board=board)
+    except BoardError as exc:
+        return _error(agent, exc, board)
+    return _with_inbox(agent, planned, board)
 
 
 @mcp.tool()
@@ -169,11 +212,13 @@ def check_paths(
 
 
 @mcp.tool()
-def claim_task(agent: str, task_id: int) -> dict[str, Any]:
-    """Claim a task (take a lease on it). Returns the lease length and the
-    closest overlapping tasks, claimed ones first."""
+def claim_task(agent: str, task_id: int, force: bool = False) -> dict[str, Any]:
+    """Claim a task (take a lease on it). Returns the lease length, the
+    closest overlapping tasks (claimed ones first) and the task's direct
+    dependencies with their results. A blocked task is refused unless force is
+    true (use it to code against an agreed contract before a dependency lands)."""
     try:
-        claimed = _store().claim(agent, task_id)
+        claimed = _store().claim(agent, task_id, force=force)
     except BoardError as exc:
         return _error(agent, exc, _task_board(task_id))
     return _with_inbox(agent, claimed, _task_board(task_id))
@@ -183,15 +228,16 @@ def claim_task(agent: str, task_id: int) -> dict[str, Any]:
 def claim_next_task(
     agent: str, avoid_overlaps: bool = True, board: str = DEFAULT_BOARD
 ) -> dict[str, Any]:
-    """Claim the highest-priority open task on a board, skipping ones whose
-    paths overlap a task another agent holds (unless avoid_overlaps is false)."""
+    """Claim the highest-priority ready task on a board (open and not blocked
+    by unfinished dependencies), skipping ones whose paths overlap a task
+    another agent holds (unless avoid_overlaps is false)."""
     try:
         claimed = _store().claim_next(agent, avoid_overlaps, board=board)
     except BoardError as exc:
         return _error(agent, exc, board)
     if claimed is None:
         return _with_inbox(
-            agent, {"task": None, "note": "no claimable open tasks"}, board
+            agent, {"task": None, "note": "no claimable ready tasks"}, board
         )
     return _with_inbox(agent, claimed, board)
 
