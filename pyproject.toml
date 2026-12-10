@@ -1,0 +1,24 @@
+[project]
+name = "msgboard"
+version = "0.1.0"
+description = "Shared SQLite task board for coding agents, served over MCP"
+readme = "README.md"
+authors = [
+    { name = "John D'Agostino", email = "john.dagostino@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "mcp[cli]>=2.3.0",
+]
+
+[project.scripts]
+msgboard = "msgboard:main"
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]
