@@ -725,6 +725,24 @@ class Board:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _review_notes(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
+        """Every change request made on a task, oldest first.
+
+        Carried in claim responses so an author reopening a task always gets
+        the reviewer's notes, even if an earlier inbox already delivered (and
+        so consumed) the 'changes_requested' post.
+        """
+        rows = conn.execute(
+            "SELECT author, body, created_at FROM posts "
+            "WHERE task_id = ? AND kind = 'changes_requested' ORDER BY id",
+            (task_id,),
+        ).fetchall()
+        return [
+            {"reviewer": r["author"], "notes": r["body"], "at": r["created_at"]}
+            for r in rows
+        ]
+
     # ---- public API -------------------------------------------------------
 
     def create_board(
@@ -1029,6 +1047,7 @@ class Board:
                 "task": task.to_dict(),
                 "lease_seconds": self.lease_seconds,
                 "dependencies": self._dependencies(conn, task_id),
+                "review_notes": self._review_notes(conn, task_id),
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
@@ -1117,6 +1136,7 @@ class Board:
                 "role": "review",
                 "lease_seconds": self.lease_seconds,
                 "dependencies": self._dependencies(conn, task_id),
+                "review_notes": self._review_notes(conn, task_id),
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),

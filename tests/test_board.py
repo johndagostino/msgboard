@@ -1352,3 +1352,25 @@ def test_pause_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
     (state,) = b.pause_board("lead")
     assert state["paused"] is True
     assert b.list_boards()[0]["description"] == "kept"
+
+
+def test_claim_response_carries_review_notes_even_after_inbox_read_them(
+    board: Board,
+) -> None:
+    t = board.post_task("lead", "x", needs_review=True)["task"]
+    fresh = board.claim("author", t["id"])
+    assert fresh["review_notes"] == []
+    board.complete("author", t["id"], "v1")
+    board.claim_next("rev", role="review")
+    board.request_changes("rev", t["id"], "add a trailing newline")
+    board.unread("author")  # the inbox delivers (and consumes) the notes post
+
+    again = board.claim("author", t["id"])
+
+    (note,) = again["review_notes"]
+    assert note["reviewer"] == "rev"
+    assert "add a trailing newline" in note["notes"]
+    board.complete("author", t["id"], "v2")
+    second_review = board.claim_next("rev", role="review")
+    assert second_review is not None
+    assert len(second_review["review_notes"]) == 1

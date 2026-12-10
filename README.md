@@ -156,7 +156,9 @@ entry) isn't done when its author finishes it:
    - `request_changes` with `notes` (required): the task reopens as `open`
      with no holder, and a `changes_requested` post addressed to the author
      carries the notes. It still needs review, so the rework goes through
-     the same loop.
+     the same loop. Whoever claims it next gets every change request so far
+     in the claim response's `review_notes`, even if their inbox already
+     showed the post.
 
 Only the current reviewer may approve or request changes. `claim_task`
 refuses a task in review. Task objects carry `needs_review`, `reviewer` (who

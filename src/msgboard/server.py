@@ -73,7 +73,9 @@ Review:
   awaiting review that they did not write, under a review lease (keep it alive
   with post/heartbeat like any claim; a lapsed one returns to the queue).
 - The reviewer then calls approve_task (task done, dependents unblocked) or
-  request_changes with notes (task reopens for work; read the notes first).
+  request_changes with notes (task reopens for work). Claim responses carry
+  `review_notes`: every change request made on the task, oldest first, so
+  read them before reworking a reopened task.
 
 Pausing (draining):
 - A lead can pause_board to stop new claims while letting work in flight
