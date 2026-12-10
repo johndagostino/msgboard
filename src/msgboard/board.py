@@ -30,11 +30,14 @@ DEFAULT_BOARD: str = "main"
 ALL_BOARDS: str = "*"
 BOARD_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TASK_KEY_RE: re.Pattern[str] = BOARD_NAME_RE
+SIGNAL_NAME_RE: re.Pattern[str] = BOARD_NAME_RE
 PLAN_FIELDS: frozenset[str] = frozenset(
     {"title", "body", "paths", "specs", "priority", "key", "depends_on", "needs_review"}
 )
 CLAIM_ROLES: frozenset[str] = frozenset({"work", "review"})
-WAIT_TASK_STATES: frozenset[str] = frozenset({"done", "ready", "claimable", "changed"})
+WAIT_TASK_STATES: frozenset[str] = frozenset(
+    {"done", "ready", "claimable", "changed", "signal"}
+)
 WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed", "drained"})
 # Waits that exist to find claimable work end early when the board is paused.
 WAIT_STOPS_ON_PAUSE: frozenset[str] = frozenset({"any_ready", "ready", "claimable"})
@@ -137,6 +140,25 @@ CREATE TABLE IF NOT EXISTS task_deps (
     PRIMARY KEY (task_id, depends_on_id)
 );
 CREATE INDEX IF NOT EXISTS task_deps_upstream ON task_deps (depends_on_id);
+
+-- Milestones a task has announced before it is done.
+CREATE TABLE IF NOT EXISTS task_signals (
+    task_id   INTEGER NOT NULL REFERENCES tasks (id),
+    name      TEXT NOT NULL,
+    note      TEXT NOT NULL DEFAULT '',
+    raised_by TEXT NOT NULL,
+    raised_at REAL NOT NULL,
+    PRIMARY KEY (task_id, name)
+);
+
+-- Edges satisfied when the upstream task raises `signal` (or is done).
+CREATE TABLE IF NOT EXISTS signal_deps (
+    task_id       INTEGER NOT NULL REFERENCES tasks (id),
+    depends_on_id INTEGER NOT NULL REFERENCES tasks (id),
+    signal        TEXT NOT NULL,
+    PRIMARY KEY (task_id, depends_on_id, signal)
+);
+CREATE INDEX IF NOT EXISTS signal_deps_upstream ON signal_deps (depends_on_id);
 """
 )
 
@@ -176,6 +198,8 @@ class Task:
     needs_review: bool = field(default=False)
     reviewer: str | None = field(default=None)
     reviewed_by: str | None = field(default=None)
+    signals: list[dict[str, Any]] = field(default_factory=list)
+    signal_deps: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -252,6 +276,21 @@ def validate_task_key(key: str) -> str:
             "or '_', starting with a letter or digit (max 64 chars)"
         )
     return key
+
+
+def validate_signal_name(name: str) -> str:
+    if not isinstance(name, str) or not SIGNAL_NAME_RE.match(name):
+        raise BoardError(
+            f"invalid signal name {name!r}: use lowercase letters, digits, '-' "
+            "or '_', starting with a letter or digit (max 64 chars)"
+        )
+    return name
+
+
+def blocker_label(blocker: dict[str, Any]) -> str:
+    """``#3`` for a task-done dependency, ``#3:api-ready`` for a signal one."""
+    signal = blocker.get("signal")
+    return f"#{blocker['id']}:{signal}" if signal else f"#{blocker['id']}"
 
 
 def overlapping_paths(mine: list[str], theirs: list[str]) -> list[str]:
@@ -431,14 +470,40 @@ class Board:
             r[0]
             for r in self._conn.execute(
                 "SELECT task_id FROM task_deps WHERE depends_on_id = ? "
+                "UNION SELECT task_id FROM signal_deps WHERE depends_on_id = ? "
                 "ORDER BY task_id",
+                (row["id"], row["id"]),
+            )
+        ]
+        signals = [
+            dict(r)
+            for r in self._conn.execute(
+                "SELECT name, note, raised_by, raised_at FROM task_signals "
+                "WHERE task_id = ? ORDER BY raised_at, name",
                 (row["id"],),
             )
         ]
+        sig_rows = self._signal_dep_rows(self._conn, row["id"])
         blocked_by = [
-            {"id": d["id"], "key": d["key"], "title": d["title"], "status": d["status"]}
+            {
+                "id": d["id"],
+                "key": d["key"],
+                "title": d["title"],
+                "status": d["status"],
+                "signal": None,
+            }
             for d in deps
             if d["status"] != "done"
+        ] + [
+            {
+                "id": d["id"],
+                "key": d["key"],
+                "title": d["title"],
+                "status": d["status"],
+                "signal": d["signal"],
+            }
+            for d in sig_rows
+            if not d["satisfied"]
         ]
         return Task(
             id=row["id"],
@@ -464,7 +529,41 @@ class Board:
             needs_review=bool(row["needs_review"]),
             reviewer=row["reviewer"],
             reviewed_by=row["reviewed_by"],
+            signals=signals,
+            signal_deps=[
+                {
+                    "id": d["id"],
+                    "key": d["key"],
+                    "signal": d["signal"],
+                    "satisfied": d["satisfied"],
+                }
+                for d in sig_rows
+            ],
         )
+
+    @staticmethod
+    def _signal_dep_rows(
+        conn: sqlite3.Connection, task_id: int
+    ) -> list[dict[str, Any]]:
+        """A task's signal dependencies with the upstream task, whether the
+        signal is raised (and its note), and whether the dep is satisfied:
+        signal raised or upstream done."""
+        rows = conn.execute(
+            "SELECT t.id, t.key, t.title, t.status, t.result, d.signal, "
+            "s.note AS signal_note, s.name IS NOT NULL AS raised "
+            "FROM signal_deps d JOIN tasks t ON t.id = d.depends_on_id "
+            "LEFT JOIN task_signals s "
+            "ON s.task_id = d.depends_on_id AND s.name = d.signal "
+            "WHERE d.task_id = ? ORDER BY t.id, d.signal",
+            (task_id,),
+        ).fetchall()
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            item = dict(r)
+            item["raised"] = bool(item["raised"])
+            item["satisfied"] = item["raised"] or item["status"] == "done"
+            result.append(item)
+        return result
 
     def _get(self, conn: sqlite3.Connection, task_id: int) -> Task:
         row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -661,12 +760,31 @@ class Board:
         board: str,
     ) -> None:
         for ref in refs:
-            dep = self._resolve_ref(conn, ref, board)
-            conn.execute(
-                "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) "
-                "VALUES (?, ?)",
-                (task_id, dep["id"]),
-            )
+            base, signal = self._split_ref(ref)
+            dep = self._resolve_ref(conn, base, board)
+            if signal is None:
+                conn.execute(
+                    "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) "
+                    "VALUES (?, ?)",
+                    (task_id, dep["id"]),
+                )
+            else:
+                conn.execute(
+                    "INSERT OR IGNORE INTO signal_deps (task_id, depends_on_id, "
+                    "signal) VALUES (?, ?, ?)",
+                    (task_id, dep["id"], signal),
+                )
+
+    @staticmethod
+    def _split_ref(ref: int | str) -> tuple[int | str, str | None]:
+        """``'<key or id>:<signal>'`` -> (key or id, signal); any other
+        reference means the whole task and has no signal."""
+        if isinstance(ref, str) and ":" in ref:
+            base, signal = ref.split(":", 1)
+            if not base:
+                raise BoardError(f"invalid dependency reference {ref!r}")
+            return base, validate_signal_name(signal)
+        return ref, None
 
     def _check_cycles(self, conn: sqlite3.Connection, new_ids: list[int]) -> None:
         """Reject cycles among newly posted tasks.
@@ -679,8 +797,9 @@ class Board:
         for task_id in new_ids:
             for (dep,) in conn.execute(
                 "SELECT depends_on_id FROM task_deps WHERE task_id = ? "
+                "UNION SELECT depends_on_id FROM signal_deps WHERE task_id = ? "
                 "ORDER BY depends_on_id",
-                (task_id,),
+                (task_id, task_id),
             ):
                 if dep in new:
                     edges[task_id].append(dep)
@@ -723,7 +842,24 @@ class Board:
             "ORDER BY t.id",
             (task_id,),
         ).fetchall()
-        return [dict(r) for r in rows]
+        full: list[dict[str, Any]] = [
+            {**dict(r), "signal": None, "signal_note": None, "raised": None}
+            for r in rows
+        ]
+        signal: list[dict[str, Any]] = [
+            {
+                "id": d["id"],
+                "key": d["key"],
+                "title": d["title"],
+                "status": d["status"],
+                "result": d["result"],
+                "signal": d["signal"],
+                "signal_note": d["signal_note"],
+                "raised": d["raised"],
+            }
+            for d in self._signal_dep_rows(conn, task_id)
+        ]
+        return full + signal
 
     @staticmethod
     def _review_notes(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
@@ -1023,7 +1159,7 @@ class Board:
                     f"task {task_id} is claimed by {task.claimed_by} "
                     f"(lease {task.lease_remaining_s}s left)"
                 )
-            blockers = ", ".join(f"#{b['id']}" for b in task.blocked_by)
+            blockers = ", ".join(blocker_label(b) for b in task.blocked_by)
             held = task.status == "claimed" and task.claimed_by == agent
             if not held:
                 self._refuse_if_paused(conn, task.board)
@@ -1215,21 +1351,16 @@ class Board:
         label = task.key or task.title
         for dep_id in task.dependents:
             if status == "done":
-                still = self._get(conn, dep_id).blocked_by
-                tail = (
-                    " - still blocked by " + ", ".join(f"#{b['id']}" for b in still)
-                    if still
-                    else " - now ready"
-                )
                 self._add_post(
                     conn,
                     dep_id,
                     "board",
                     "unblocked",
-                    f"dependency #{task.id} ({label}) done: {text}{tail}",
+                    f"dependency #{task.id} ({label}) done: {text}"
+                    f"{self._still_blocked_tail(conn, dep_id)}",
                     task.board,
                 )
-            else:
+            elif self._blocked_by_task(conn, dep_id, task.id):
                 self._add_post(
                     conn,
                     dep_id,
@@ -1239,6 +1370,97 @@ class Board:
                     "- needs a decision",
                     task.board,
                 )
+
+    def _still_blocked_tail(self, conn: sqlite3.Connection, task_id: int) -> str:
+        still = self._get(conn, task_id).blocked_by
+        if not still:
+            return " - now ready"
+        return " - still blocked by " + ", ".join(blocker_label(b) for b in still)
+
+    def _blocked_by_task(
+        self, conn: sqlite3.Connection, task_id: int, upstream_id: int
+    ) -> bool:
+        """Whether ``task_id`` still waits on ``upstream_id`` (a full dep, or
+        a signal dep whose signal is not raised)."""
+        return any(b["id"] == upstream_id for b in self._get(conn, task_id).blocked_by)
+
+    def raise_signal(
+        self, agent: str, task_id: int, name: str, note: str = ""
+    ) -> dict[str, Any]:
+        """Announce a milestone on a task before it is done, so tasks that
+        depend on ``'<key or id>:<name>'`` become ready.
+
+        Only the agent holding the task (claimed by them, or its author while
+        it is in review) may raise. Raising again is a no-op that returns the
+        existing signal with already_raised=True.
+        """
+        validate_signal_name(name)
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+            holds = task.status in ("claimed", "review") and task.claimed_by == agent
+            if not holds:
+                raise BoardError(
+                    f"you do not hold task {task_id} (status {task.status}, "
+                    f"claimed_by {task.claimed_by}); only its holder raises signals"
+                )
+            existing = conn.execute(
+                "SELECT name, note, raised_by, raised_at FROM task_signals "
+                "WHERE task_id = ? AND name = ?",
+                (task_id, name),
+            ).fetchone()
+            if existing is not None:
+                return {
+                    "task": task.to_dict(),
+                    "signal": dict(existing),
+                    "already_raised": True,
+                }
+            now = self._now()
+            conn.execute(
+                "INSERT INTO task_signals (task_id, name, note, raised_by, raised_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (task_id, name, note, agent, now),
+            )
+            if task.status == "claimed":
+                self._renew(conn, task_id)
+            self._add_post(
+                conn,
+                task_id,
+                agent,
+                "signal",
+                f"signal {name} raised: {note}",
+                task.board,
+            )
+            label = task.key or task.title
+            waiting = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT task_id FROM signal_deps WHERE depends_on_id = ? "
+                    "AND signal = ? ORDER BY task_id",
+                    (task_id, name),
+                )
+            ]
+            for dep_id in waiting:
+                self._add_post(
+                    conn,
+                    dep_id,
+                    "board",
+                    "unblocked",
+                    f"dependency #{task_id} ({label}) signal '{name}' raised: {note}"
+                    f"{self._still_blocked_tail(conn, dep_id)}",
+                    task.board,
+                )
+            return {
+                "task": self._get(conn, task_id).to_dict(),
+                "signal": {
+                    "name": name,
+                    "note": note,
+                    "raised_by": agent,
+                    "raised_at": now,
+                },
+                "already_raised": False,
+            }
 
     def complete(self, agent: str, task_id: int, result: str) -> dict[str, Any]:
         """Mark a task done, or for a needs_review task, hand it to review.
@@ -1424,6 +1646,7 @@ class Board:
         until: str = "done",
         timeout_s: float = 120,
         poll_s: float = 0.5,
+        signal: str | None = None,
     ) -> Generator[float, None, dict[str, Any]]:
         """The wait_for loop as a generator, so sync and async callers can
         drive it with their own sleep.
@@ -1443,11 +1666,19 @@ class Board:
                 f"invalid until {until!r} for a board wait (no task_id); use one "
                 f"of {sorted(WAIT_BOARD_STATES)}"
             )
+        if until == "signal":
+            if signal is None:
+                raise BoardError("until='signal' needs signal=<name>")
+            validate_signal_name(signal)
+        elif signal is not None:
+            raise BoardError(
+                f"signal={signal!r} only applies to until='signal', not {until!r}"
+            )
         timeout = min(max(float(timeout_s), 0.0), MAX_WAIT_SECONDS)
         poll = max(float(poll_s), MIN_POLL_SECONDS)
         # Fail fast on a missing task or board.
         self._wait_probe(agent, task_id, board, until)
-        return self._wait_gen(agent, task_id, board, until, timeout, poll)
+        return self._wait_gen(agent, task_id, board, until, timeout, poll, signal)
 
     def _wait_gen(
         self,
@@ -1457,6 +1688,7 @@ class Board:
         until: str,
         timeout: float,
         poll: float,
+        signal: str | None = None,
     ) -> Generator[float, None, dict[str, Any]]:
         start = self._now()
         baseline, _, _ = self._wait_probe(agent, task_id, board, until)
@@ -1465,7 +1697,9 @@ class Board:
         self._renew_held(agent)
         while True:
             marker, task, paused = self._wait_probe(agent, task_id, board, until)
-            satisfied = self._wait_satisfied(agent, until, baseline, marker, task)
+            satisfied = self._wait_satisfied(
+                agent, until, baseline, marker, task, signal
+            )
             note: str | None = None
             if not satisfied and paused is not None and until in WAIT_STOPS_ON_PAUSE:
                 note = f"{paused}; stop picking up work"
@@ -1476,7 +1710,8 @@ class Board:
                 and until != "changed"
                 and task.status in ("done", "abandoned")
             ):
-                note = f"task {task_id} is {task.status}; it will never be {until}"
+                goal = f"raise {signal!r}" if until == "signal" else f"be {until}"
+                note = f"task {task_id} is {task.status}; it will never {goal}"
             now = self._now()
             elapsed = now - start
             if satisfied or note is not None or elapsed >= timeout:
@@ -1503,7 +1738,12 @@ class Board:
 
     @staticmethod
     def _wait_satisfied(
-        agent: str, until: str, baseline: Any, marker: Any, task: Task | None
+        agent: str,
+        until: str,
+        baseline: Any,
+        marker: Any,
+        task: Task | None,
+        signal: str | None = None,
     ) -> bool:
         if until == "changed":
             return marker != baseline
@@ -1517,6 +1757,10 @@ class Board:
             return task.status == "done"
         if until == "ready":
             return task.ready
+        if until == "signal":
+            return task.status == "done" or any(
+                s["name"] == signal for s in task.signals
+            )
         # claimable: probing expired lapsed leases, which reopens them.
         return task.ready or (task.status == "claimed" and task.claimed_by == agent)
 
@@ -1530,11 +1774,13 @@ class Board:
         timeout_s: float = 120,
         poll_s: float = 0.5,
         sleep: Callable[[float], None] = time.sleep,
+        signal: str | None = None,
     ) -> dict[str, Any]:
         """Block until a task (task_id given) or a board reaches a state.
 
         Task states: done | ready (open and unblocked) | claimable (ready, or
-        its lease lapsed) | changed (updated or posted on). Board states:
+        its lease lapsed) | changed (updated or posted on) | signal (the task
+        raised ``signal``, or is done). Board states:
         any_ready (claim_next would hand this agent a task) | changed (any new
         post) | drained (nothing claimed or in review). Waits for claimable
         work (any_ready, ready, claimable) end early if the board is paused. Returns {"satisfied", "waited_s", "task"}. Renews the leases
@@ -1547,6 +1793,7 @@ class Board:
             until=until,
             timeout_s=timeout_s,
             poll_s=poll_s,
+            signal=signal,
         )
         while True:
             try:

@@ -55,12 +55,26 @@ Dependencies:
 - Completing a task posts an 'unblocked' note on its dependents; abandoning
   one posts a 'blocked' note.
 
+Ready signals:
+- A task can announce a milestone before it is done with raise_signal (e.g.
+  "api-ready" once the interface exists, while tests and docs continue).
+  Raise a signal as soon as dependents can safely start, with a note telling
+  them what they can rely on (names, signatures, files).
+- Depend on "key:signal" (or "id:signal") when you only need that milestone,
+  not the whole task: the dependency is met when the signal is raised or the
+  task is done. Prefer this over force-claiming a blocked task.
+- Raising posts 'unblocked' on signal dependents; their claim responses carry
+  the signal note in `dependencies` (signal, signal_note, raised). Task dicts
+  show `signals` raised and `signal_deps`. Wait for one with
+  wait_for(task_id=N, until="signal", signal="api-ready").
+
 Waiting:
 - When you are blocked (waiting on a dependency, a review, or for any task to
   become ready), call wait_for instead of looping on get_task, list_tasks or
   claim_next_task. It returns as soon as the state is reached, or after
   timeout_s (max 600) with satisfied=false; call it again to keep waiting.
-- wait_for(task_id=N, until="done" | "ready" | "claimable" | "changed"), or
+- wait_for(task_id=N, until="done" | "ready" | "claimable" | "changed" |
+  "signal" (with signal=<name>)), or
   wait_for(board=B, until="any_ready" | "changed" | "drained") with no
   task_id.
 - While you wait, the leases on every task you hold are renewed for you.
@@ -200,7 +214,9 @@ def post_task(
     paths: files/dirs/globs you expect the task to change (e.g. "src/render/**").
     specs: the specs/tests this task should make pass.
     key: optional slug, unique on the board, usable as a dependency reference.
-    depends_on: ids or keys of tasks on the same board that must be done first.
+    depends_on: ids or keys of tasks on the same board that must be done first,
+    or "key:signal" / "id:signal" to wait only until that task raises the signal
+    (or is done).
     needs_review: completing the task sends it to review; it is done only when
     another agent approves it.
     Returns the task plus any live tasks on the same board whose paths overlap.
@@ -230,7 +246,8 @@ def post_plan(
     """Post several tasks at once, all or nothing. Each task: title (required),
     body, paths, specs, priority, key, depends_on, needs_review. depends_on
     may name keys of other tasks in this plan (forward refs allowed) or tasks
-    already on the board. A bad ref, duplicate key or cycle rejects the whole
+    already on the board, and "key:signal" waits only for that task's signal
+    (or for it to be done). A bad ref, duplicate key or cycle rejects the whole
     plan."""
     try:
         planned = _store().post_plan(agent, tasks, board=board)
@@ -357,6 +374,20 @@ def heartbeat(agent: str, task_id: int) -> dict[str, Any]:
 
 
 @mcp.tool()
+def raise_signal(agent: str, task_id: int, name: str, note: str = "") -> dict[str, Any]:
+    """Announce a milestone on a task you hold (e.g. "api-ready") before it is
+    done, so tasks depending on "key:name" become ready. note: what dependents
+    can now rely on. Raising the same signal again changes nothing
+    (already_raised=true). Renews your lease."""
+    scope: str = _task_board(task_id)
+    try:
+        raised = _store().raise_signal(agent, task_id, name, note)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, raised, scope)
+
+
+@mcp.tool()
 def complete_task(agent: str, task_id: int, result: str) -> dict[str, Any]:
     """Mark a task done. result: what changed, PR link, specs now passing.
     A needs_review task goes to 'review' instead, until a reviewer approves."""
@@ -431,11 +462,13 @@ async def wait_for(
     board: str = DEFAULT_BOARD,
     until: str = "done",
     timeout_s: float = 120,
+    signal: str | None = None,
 ) -> dict[str, Any]:
     """Block until a task or board reaches a state, instead of polling.
 
     With task_id, until: done | ready (open and unblocked) | claimable (ready,
-    or its lease lapsed) | changed (updated or posted on). Without task_id,
+    or its lease lapsed) | changed (updated or posted on) | signal (the task
+    raised `signal`, or is done; signal is required). Without task_id,
     on `board`, until: any_ready (claim_next_task would give you a task) |
     changed (any new post) | drained (nothing claimed or in review, for a
     lead after pause_board). timeout_s is capped at 600. Returns satisfied,
@@ -460,6 +493,7 @@ async def wait_for(
                 until=until,
                 timeout_s=timeout_s,
                 poll_s=WAIT_POLL_S,
+                signal=signal,
             )
         )
         while True:

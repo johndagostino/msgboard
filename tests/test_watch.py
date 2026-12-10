@@ -156,3 +156,46 @@ def test_paused_board_shows_banner_and_drain_state(tmp_path: Path) -> None:
     assert "PAUSED" in out
     assert "deploy" in out
     assert "draining, 1 in flight" in out
+
+
+def test_signal_waits_and_raised_signals_are_shown(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    api = board.post_task("lead", "build api", key="api")["task"]
+    docs = board.post_task("lead", "docs", key="docs")["task"]
+    waiting = board.post_task("lead", "client", depends_on=["docs:docs-ready"])["task"]
+    freed = board.post_task("lead", "cli", depends_on=["api:api-ready"])["task"]
+    board.claim("alice", api["id"])
+    board.raise_signal("alice", api["id"], "api-ready", "foo() is in")
+    board.close()
+
+    snap = snapshot(connect_readonly(db))
+
+    by_id = {t.id: t for t in snap.boards[0].tasks}
+    assert by_id[waiting["id"]].blocked_by_signals == [(docs["id"], "docs-ready")]
+    assert not by_id[waiting["id"]].ready
+    assert by_id[freed["id"]].ready
+    assert by_id[api["id"]].signals == ["api-ready"]
+    out = _text(render(snap, str(db)))
+    assert f"waits on #{docs['id']}:docs-ready" in out
+    assert "⚑ api-ready" in out
+
+
+def test_snapshot_tolerates_db_without_signal_tables(tmp_path: Path) -> None:
+    db = tmp_path / "pre-signals.db"
+    board = Board(db)
+    api = board.post_task("lead", "api", key="api")["task"]
+    ui = board.post_task("lead", "ui", depends_on=["api"])["task"]
+    board.close()
+    raw = sqlite3.connect(db)
+    raw.execute("DROP TABLE signal_deps")
+    raw.execute("DROP TABLE task_signals")
+    raw.commit()
+    raw.close()
+
+    snap = snapshot(connect_readonly(db))
+
+    by_id = {t.id: t for t in snap.boards[0].tasks}
+    assert by_id[ui["id"]].blocked_by == [api["id"]]
+    assert by_id[api["id"]].signals == []
+    assert f"waits on #{api['id']}" in _text(render(snap, str(db)))

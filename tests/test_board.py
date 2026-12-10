@@ -10,6 +10,8 @@ import pytest
 
 from msgboard.board import Board, BoardError, paths_overlap
 
+NO_SIGNAL: dict[str, Any] = {"signal": None, "signal_note": None, "raised": None}
+
 
 class Clock:
     def __init__(self) -> None:
@@ -423,7 +425,7 @@ def test_blocked_and_ready_fields(board: Board) -> None:
     assert b["ready"] is False
     assert b["status"] == "open"
     assert b["blocked_by"] == [
-        {"id": a["id"], "key": "a", "title": "a", "status": "open"}
+        {"id": a["id"], "key": "a", "title": "a", "status": "open", "signal": None}
     ]
     listed = {t["id"]: t for t in board.list_tasks()}
     assert listed[a["id"]]["dependents"] == [b["id"]]
@@ -483,8 +485,16 @@ def test_claim_response_carries_dependency_results(board: Board) -> None:
             "title": "a",
             "status": "done",
             "result": "API ready: Board.foo()",
+            **NO_SIGNAL,
         },
-        {"id": b["id"], "key": None, "title": "b", "status": "open", "result": None},
+        {
+            "id": b["id"],
+            "key": None,
+            "title": "b",
+            "status": "open",
+            "result": None,
+            **NO_SIGNAL,
+        },
     ]
     assert board.claim("carol", b["id"])["dependencies"] == []
 
@@ -1374,3 +1384,310 @@ def test_claim_response_carries_review_notes_even_after_inbox_read_them(
     second_review = board.claim_next("rev", role="review")
     assert second_review is not None
     assert len(second_review["review_notes"]) == 1
+
+
+# ---- ready signals ----------------------------------------------------------
+
+
+def _posts(board: Board, task_id: int, kind: str) -> list[str]:
+    return [p["body"] for p in board.get_task(task_id)["posts"] if p["kind"] == kind]
+
+
+def test_raise_signal_records_posts_and_is_idempotent(board: Board) -> None:
+    t = board.post_task("lead", "api", key="api")["task"]
+    board.claim("alice", t["id"])
+
+    first = board.raise_signal("alice", t["id"], "api-ready", "Board.foo() exists")
+
+    assert first["already_raised"] is False
+    assert first["signal"]["name"] == "api-ready"
+    assert first["signal"]["note"] == "Board.foo() exists"
+    assert first["signal"]["raised_by"] == "alice"
+    (sig,) = first["task"]["signals"]
+    assert sig["name"] == "api-ready" and sig["raised_by"] == "alice"
+    assert _posts(board, t["id"], "signal") == [
+        "signal api-ready raised: Board.foo() exists"
+    ]
+
+    again = board.raise_signal("alice", t["id"], "api-ready", "different note")
+
+    assert again["already_raised"] is True
+    assert again["signal"]["note"] == "Board.foo() exists"
+    assert len(_posts(board, t["id"], "signal")) == 1
+
+
+def test_raise_signal_refused_for_non_holder_and_bad_name(board: Board) -> None:
+    t = board.post_task("lead", "api")["task"]
+    with pytest.raises(BoardError, match="do not hold"):
+        board.raise_signal("alice", t["id"], "api-ready")
+    board.claim("alice", t["id"])
+    with pytest.raises(BoardError, match="do not hold"):
+        board.raise_signal("bob", t["id"], "api-ready")
+    with pytest.raises(BoardError, match="invalid signal name"):
+        board.raise_signal("alice", t["id"], "API Ready")
+    assert board.get_task(t["id"])["task"]["signals"] == []
+
+
+def test_raise_signal_allowed_for_author_while_in_review(board: Board) -> None:
+    t = board.post_task("lead", "api", needs_review=True)["task"]
+    board.claim("alice", t["id"])
+    board.complete("alice", t["id"], "v1")
+    board.claim_next("rev", role="review")
+
+    res = board.raise_signal("alice", t["id"], "docs-ready")
+
+    assert res["already_raised"] is False
+    with pytest.raises(BoardError):
+        board.raise_signal("rev", t["id"], "other")
+
+
+def test_signal_dep_refs_in_post_task_and_post_plan(board: Board) -> None:
+    api = board.post_task("lead", "api", key="api")["task"]
+    by_key = board.post_task("lead", "k", depends_on=["api:api-ready"])["task"]
+    by_id = board.post_task("lead", "i", depends_on=[f"{api['id']}:api-ready"])["task"]
+
+    for t in (by_key, by_id):
+        assert t["depends_on"] == []
+        assert t["signal_deps"] == [
+            {"id": api["id"], "key": "api", "signal": "api-ready", "satisfied": False}
+        ]
+        assert t["blocked_by"][0]["signal"] == "api-ready"
+        assert t["ready"] is False
+    assert board.get_task(api["id"])["task"]["dependents"] == [
+        by_key["id"],
+        by_id["id"],
+    ]
+
+    plan = board.post_plan(
+        "lead",
+        [
+            {"title": "client", "depends_on": ["core:schema-ready", "api"]},
+            {"title": "core", "key": "core"},
+        ],
+    )["tasks"]
+    client, core = plan
+    assert client["depends_on"] == [api["id"]]
+    assert client["signal_deps"][0]["id"] == core["id"]
+    assert client["signal_deps"][0]["signal"] == "schema-ready"
+
+
+@pytest.mark.parametrize("ref", ["nope:api-ready", "999:api-ready", "api:Bad!", ":x"])
+def test_signal_dep_bad_refs_rejected(board: Board, ref: str) -> None:
+    board.post_task("lead", "api", key="api")
+    with pytest.raises(BoardError):
+        board.post_task("lead", "x", depends_on=[ref])
+    assert len(board.list_tasks()) == 1
+
+
+def test_cycle_detection_covers_signal_deps(board: Board) -> None:
+    with pytest.raises(BoardError, match="cycle"):
+        board.post_plan(
+            "lead",
+            [
+                {"title": "a", "key": "a", "depends_on": ["b:ready"]},
+                {"title": "b", "key": "b", "depends_on": ["a"]},
+            ],
+        )
+    with pytest.raises(BoardError, match="cycle"):
+        board.post_task("lead", "self", key="self", depends_on=["self:x"])
+    assert board.list_tasks() == []
+
+
+def test_signal_dep_satisfied_by_signal_or_done_not_abandon(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", key="b")["task"]
+    c = board.post_task("lead", "c", key="c")["task"]
+    on_a = board.post_task("lead", "on-a", depends_on=["a:ready"])["task"]
+    on_b = board.post_task("lead", "on-b", depends_on=["b:ready"])["task"]
+    on_c = board.post_task("lead", "on-c", depends_on=["c:ready"])["task"]
+
+    board.claim("w", a["id"])
+    board.raise_signal("w", a["id"], "ready")
+    board.claim("w", b["id"])
+    board.complete("w", b["id"], "done without signalling")
+    board.claim("w", c["id"])
+    board.abandon("w", c["id"], "gave up")
+
+    got = {t["id"]: t for t in board.list_tasks()}
+    assert got[on_a["id"]]["ready"] is True
+    assert got[on_a["id"]]["signal_deps"][0]["satisfied"] is True
+    assert got[on_b["id"]]["ready"] is True
+    assert got[on_c["id"]]["ready"] is False
+    assert got[on_c["id"]]["blocked_by"][0]["signal"] == "ready"
+    assert _posts(board, on_c["id"], "blocked")
+
+
+def test_raise_signal_posts_unblocked_and_claim_next_hands_out(board: Board) -> None:
+    api = board.post_task("lead", "api", key="api")["task"]
+    other = board.post_task("lead", "other", key="other")["task"]
+    ready = board.post_task("lead", "r", depends_on=["api:api-ready"])["task"]
+    still = board.post_task(
+        "lead", "s", depends_on=["api:api-ready", "other"], priority=-1
+    )["task"]
+    board.claim("alice", api["id"])
+    board.claim("bob", other["id"])
+
+    board.raise_signal("alice", api["id"], "api-ready", "foo() landed")
+
+    head = f"dependency #{api['id']} (api) signal 'api-ready' raised: foo() landed"
+    assert _posts(board, ready["id"], "unblocked") == [f"{head} - now ready"]
+    assert _posts(board, still["id"], "unblocked") == [
+        f"{head} - still blocked by #{other['id']}"
+    ]
+    nxt = board.claim_next("carol")
+    assert nxt is not None and nxt["task"]["id"] == ready["id"]
+
+
+def test_complete_notifies_signal_dependents_once(board: Board) -> None:
+    api = board.post_task("lead", "api", key="api")["task"]
+    both = board.post_task("lead", "b", depends_on=["api", "api:api-ready"])["task"]
+    sig_only = board.post_task("lead", "s", depends_on=["api:api-ready"])["task"]
+    board.claim("alice", api["id"])
+
+    board.complete("alice", api["id"], "shipped")
+
+    assert len(_posts(board, both["id"], "unblocked")) == 1
+    assert _posts(board, sig_only["id"], "unblocked") == [
+        f"dependency #{api['id']} (api) done: shipped - now ready"
+    ]
+
+
+def test_approve_notifies_signal_dependents(board: Board) -> None:
+    api = board.post_task("lead", "api", key="api", needs_review=True)["task"]
+    dep = board.post_task("lead", "d", depends_on=["api:api-ready"])["task"]
+    board.claim("alice", api["id"])
+    board.complete("alice", api["id"], "v1")
+    assert board.get_task(dep["id"])["task"]["ready"] is False
+    board.claim_next("rev", role="review")
+
+    board.approve("rev", api["id"])
+
+    (body,) = _posts(board, dep["id"], "unblocked")
+    assert body.endswith(" - now ready")
+    assert board.get_task(dep["id"])["task"]["ready"] is True
+
+
+def test_claim_response_dependencies_include_signal_deps(board: Board) -> None:
+    api = board.post_task("lead", "api", key="api")["task"]
+    docs = board.post_task("lead", "docs", key="docs")["task"]
+    dep = board.post_task("lead", "d", depends_on=["api:api-ready", "docs:docs-ready"])[
+        "task"
+    ]
+    board.claim("alice", api["id"])
+    board.raise_signal("alice", api["id"], "api-ready", "use Board.foo()")
+
+    res = board.claim("bob", dep["id"], force=True)
+
+    assert res["dependencies"] == [
+        {
+            "id": api["id"],
+            "key": "api",
+            "title": "api",
+            "status": "claimed",
+            "result": None,
+            "signal": "api-ready",
+            "signal_note": "use Board.foo()",
+            "raised": True,
+        },
+        {
+            "id": docs["id"],
+            "key": "docs",
+            "title": "docs",
+            "status": "open",
+            "result": None,
+            "signal": "docs-ready",
+            "signal_note": None,
+            "raised": False,
+        },
+    ]
+    assert res["task"]["signal_deps"] == [
+        {"id": api["id"], "key": "api", "signal": "api-ready", "satisfied": True},
+        {"id": docs["id"], "key": "docs", "signal": "docs-ready", "satisfied": False},
+    ]
+
+
+def test_wait_for_signal(board: Board, other: Board, fake_sleep: FakeSleep) -> None:
+    t = board.post_task("lead", "api")["task"]
+    other.claim("w1", t["id"])
+    fake_sleep.on_sleep[2] = lambda: other.raise_signal("w1", t["id"], "api-ready")
+
+    res = board.wait_for(
+        "w2", task_id=t["id"], until="signal", signal="api-ready", sleep=fake_sleep
+    )
+
+    assert res["satisfied"] is True
+    assert fake_sleep.calls == 2
+
+    done = board.post_task("lead", "done")["task"]
+    other.claim("w1", done["id"])
+    fake_sleep.on_sleep[fake_sleep.calls + 1] = lambda: other.complete(
+        "w1", done["id"], "ok"
+    )
+    res = board.wait_for(
+        "w2", task_id=done["id"], until="signal", signal="never", sleep=fake_sleep
+    )
+    assert res["satisfied"] is True
+    assert res["task"]["status"] == "done"
+
+
+def test_wait_for_signal_validation(board: Board, fake_sleep: FakeSleep) -> None:
+    t = board.post_task("lead", "api")["task"]
+    with pytest.raises(BoardError, match="signal"):
+        board.wait_for("w", task_id=t["id"], until="signal", sleep=fake_sleep)
+    with pytest.raises(BoardError, match="invalid signal name"):
+        board.wait_for(
+            "w", task_id=t["id"], until="signal", signal="Bad", sleep=fake_sleep
+        )
+    with pytest.raises(BoardError):
+        board.wait_for("w", task_id=t["id"], until="done", signal="x", sleep=fake_sleep)
+    with pytest.raises(BoardError):
+        board.wait_for("w", until="signal", signal="x", sleep=fake_sleep)
+
+
+def test_wait_for_signal_stops_when_task_abandoned(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "api")["task"]
+    board.claim("w1", t["id"])
+    board.abandon("w1", t["id"], "nope")
+
+    res = board.wait_for(
+        "w2", task_id=t["id"], until="signal", signal="api-ready", sleep=fake_sleep
+    )
+
+    assert res["satisfied"] is False
+    assert "never raise 'api-ready'" in res["note"]
+
+
+def test_existing_db_gains_signal_tables_without_rebuild(tmp_path: Path) -> None:
+    db = tmp_path / "pre-signals.db"
+    b = Board(db)
+    t = b.post_task("lead", "kept", key="kept")["task"]
+    b.close()
+    raw = sqlite3.connect(db)
+    raw.execute("DROP TABLE signal_deps")
+    raw.execute("DROP TABLE task_signals")
+    tasks_sql = raw.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+    ).fetchone()[0]
+    raw.commit()
+    raw.close()
+
+    reopened = Board(db)
+
+    tables = {
+        r[0]
+        for r in reopened._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    assert {"task_signals", "signal_deps"} <= tables
+    assert (
+        reopened._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone()[0]
+        == tasks_sql
+    )
+    got = reopened.get_task(t["id"])["task"]
+    assert got["title"] == "kept" and got["signals"] == []
+    reopened.post_task("lead", "d", depends_on=["kept:ready"])

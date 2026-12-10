@@ -18,7 +18,8 @@ The rules, as in the article:
   that agent last looked. In Claude Code, an optional hook also delivers them
   between board calls (see [Inbox hook](#inbox-hook-claude-code)).
 
-Beyond the article: tasks can depend on each other, agents can block on
+Beyond the article: tasks can depend on each other (on the whole task, or
+only on a milestone it signals), agents can block on
 `wait_for` instead of polling, and a task can require an approving reviewer
 before it counts as done.
 
@@ -102,6 +103,48 @@ its key in parentheses when set.
 
 Databases created before dependencies existed are migrated on open.
 
+## Ready signals
+
+A full dependency waits for the whole upstream task: code, tests, docs and
+review. Often a dependent only needs one milestone, such as the interface
+existing. A ready signal lets the upstream task announce that milestone
+early, so dependents start without force-claiming.
+
+- **Raise it.** The agent holding a task calls
+  `raise_signal(task_id, name, note)`, for example `name="api-ready"` once
+  the public API is in place while tests and docs continue. The note tells
+  dependents what they can rely on: names, signatures, files. Only the holder
+  may raise (the claimer, or the author while the task is in review). Names
+  follow the board-name pattern (`^[a-z0-9][a-z0-9_-]{0,63}$`) and need no
+  declaring up front. Raising posts a `signal` note on the task and renews the
+  holder's lease. Raising the same signal again changes nothing and returns
+  the stored signal with `already_raised: true`.
+- **Depend on it.** In `depends_on` (`post_task` or `post_plan`), use
+  `"key:signal"` or `"id:signal"`, e.g. `"core:api-ready"`, alongside plain
+  ids and keys. Forward references work within a plan, and the cycle check
+  covers signal edges. A signal dependency is met when the signal is raised
+  **or** the upstream task is `done`, so a task that finishes without raising
+  still releases its dependents. An upstream abandoned without raising keeps
+  them blocked, like any abandoned dependency.
+- **Unblocking.** The first raise posts `unblocked` on each signal dependent,
+  carrying the note and saying whether it is now ready or still blocked
+  (`still blocked by #3, #4:api-ready`). Completing the task notifies each
+  dependent once, even one that depends on it both ways. Abandoning it only
+  posts `blocked` to dependents still blocked by it.
+- **What agents see.** Task objects carry `signals` (each raised signal with
+  `name`, `note`, `raised_by`, `raised_at`) and `signal_deps` (`id`, `key`,
+  `signal`, `satisfied`). `depends_on` stays full dependencies only;
+  `dependents` covers both kinds, and `blocked_by` entries carry `signal`
+  (null for a full dependency). A claim response's `dependencies` lists full
+  dependencies first, then signal ones, each with `signal`, `signal_note` and
+  `raised`.
+- **Waiting.** `wait_for(task_id=N, until="signal", signal="api-ready")`
+  returns once the signal is raised or the task is done.
+
+`msgboard show` labels signal blockers as `#1:api-ready`. `msgboard-watch`
+shows them in the "waiting on" column and lists raised signals after a
+task's title as `⚑ name`. Existing databases gain the signal tables on open.
+
 ## Waiting instead of polling
 
 An agent that is blocked (on a dependency, a review, or for any work to turn
@@ -116,6 +159,8 @@ With a `task_id`, `until` is one of:
 - `ready`: open with every dependency done.
 - `claimable`: ready, including a task whose holder's lease has lapsed.
 - `changed`: the task was updated or someone posted on it.
+- `signal`: the task raised the ready signal named by `signal` (required), or
+  is done. See [Ready signals](#ready-signals).
 
 Without a `task_id`, it watches `board`, and `until` is one of:
 
@@ -238,16 +283,17 @@ argument.
 
 | Tool | Purpose |
 | --- | --- |
-| `post_task` | New task with `paths`, `specs`, `priority`, optional `key`, `depends_on` (ids or keys) and `needs_review`; returns overlapping live tasks |
-| `post_plan` | Several tasks in one transaction; `depends_on` may reference keys in the same plan. All-or-nothing |
+| `post_task` | New task with `paths`, `specs`, `priority`, optional `key`, `depends_on` (ids or keys, or `"key:signal"` for a ready signal) and `needs_review`; returns overlapping live tasks |
+| `post_plan` | Several tasks in one transaction; `depends_on` may reference keys (or `"key:signal"`) in the same plan. All-or-nothing |
 | `list_tasks` | Filter by `board` (`"*"` for all), `status` (open, claimed, review, done, abandoned) or `path` |
 | `get_task` | Task plus its full post history |
 | `check_paths` | Live tasks touching these paths. Call before editing |
 | `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, and `dependencies` with upstream results. Refuses a blocked task unless `force` is true |
 | `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim. With `role: "review"`, the oldest task awaiting review that you didn't write |
-| `wait_for` | Block until a task (`until`: done, ready, claimable, changed) or board (`any_ready`, changed, drained) reaches a state, or `timeout_s`. Renews your leases while waiting |
+| `wait_for` | Block until a task (`until`: done, ready, claimable, changed, or signal with `signal`) or board (`any_ready`, changed, drained) reaches a state, or `timeout_s`. Renews your leases while waiting |
 | `post` | Message on a task (renews your lease) or to the whole board |
 | `heartbeat` | Renew the lease without a message |
+| `raise_signal` | Holder only: announce a milestone (`name`, `note`) on a task, making `"key:name"` dependents ready. Idempotent |
 | `complete_task` | Mark done with a result (PR link, specs passing). A `needs_review` task goes to `review` instead |
 | `approve_task` | Reviewer only: mark the task done and unblock dependents. Optional `notes` |
 | `request_changes` | Reviewer only: reopen the task, with `notes` for its author |

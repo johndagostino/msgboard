@@ -9,7 +9,7 @@ import os
 import time
 from typing import Any
 
-from msgboard.board import Board, BoardError
+from msgboard.board import Board, BoardError, blocker_label
 
 
 def _ts(epoch: float) -> str:
@@ -28,7 +28,7 @@ def _task_line(t: dict[str, Any]) -> str:
     if t["status"] == "open":
         blocked: list[dict[str, Any]] = t.get("blocked_by") or []
         if blocked:
-            deps = "  blocked by " + ",".join(f"#{d['id']}" for d in blocked)
+            deps = "  blocked by " + ",".join(blocker_label(d) for d in blocked)
         else:
             deps = "  ready"
     return f"#{t['id']:<4} {t['status']:<9}{who}  {t['title']}{key}{deps}  [{paths}]"

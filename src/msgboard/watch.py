@@ -3,7 +3,7 @@
 Opens the database read-only and reads it with plain SQL rather than the
 Board class, so watching a live board can never migrate its schema under a
 running server. Columns and tables added by newer versions (boards, keys,
-dependencies, review) are used when present and skipped when not.
+dependencies, review, ready signals) are used when present and skipped when not.
 """
 
 from __future__ import annotations
@@ -58,15 +58,30 @@ class TaskView:
     blocked_by: list[int] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
     reviewer: str | None = None
+    # Unmet signal dependencies as (upstream id, signal name).
+    blocked_by_signals: list[tuple[int, str]] = field(default_factory=list)
+    signals: list[str] = field(default_factory=list)
+
+    @property
+    def blocked(self) -> bool:
+        return self.status == "open" and bool(
+            self.blocked_by or self.blocked_by_signals
+        )
+
+    @property
+    def waits_on(self) -> list[str]:
+        """Labels of what a task waits on: ``#3`` or ``#5:api-ready``."""
+        labels = [(i, f"#{i}") for i in self.blocked_by]
+        labels += [(i, f"#{i}:{sig}") for i, sig in self.blocked_by_signals]
+        return [label for _, label in sorted(labels)]
 
     @property
     def ready(self) -> bool:
-        return self.status == "open" and not self.blocked_by
+        return self.status == "open" and not self.blocked
 
     @property
     def sort_key(self) -> tuple[int, int, int]:
-        blocked = 1 if self.status == "open" and self.blocked_by else 0
-        return (STATUS_ORDER.get(self.status, 9), blocked, self.id)
+        return (STATUS_ORDER.get(self.status, 9), 1 if self.blocked else 0, self.id)
 
 
 @dataclass
@@ -143,6 +158,26 @@ def snapshot(
         ):
             blocked.setdefault(r["task_id"], []).append(r["depends_on_id"])
 
+    raised: dict[int, list[str]] = {}
+    if "task_signals" in tables:
+        for r in conn.execute(
+            "SELECT task_id, name FROM task_signals ORDER BY raised_at, name"
+        ):
+            raised.setdefault(r["task_id"], []).append(r["name"])
+
+    blocked_signals: dict[int, list[tuple[int, str]]] = {}
+    if "signal_deps" in tables:
+        for r in conn.execute(
+            "SELECT d.task_id, d.depends_on_id, d.signal FROM signal_deps d "
+            "JOIN tasks t ON t.id = d.depends_on_id WHERE t.status != 'done' "
+            "ORDER BY d.depends_on_id, d.signal"
+        ):
+            if r["signal"] in raised.get(r["depends_on_id"], []):
+                continue
+            blocked_signals.setdefault(r["task_id"], []).append(
+                (r["depends_on_id"], r["signal"])
+            )
+
     tasks: list[TaskView] = []
     for r in conn.execute("SELECT * FROM tasks"):
         lease = r["lease_expires"]
@@ -163,6 +198,8 @@ def snapshot(
                 blocked_by=blocked.get(r["id"], []),
                 paths=_json_list(r["paths"]),
                 reviewer=r["reviewer"] if "reviewer" in task_cols else None,
+                blocked_by_signals=blocked_signals.get(r["id"], []),
+                signals=raised.get(r["id"], []),
             )
         )
 
@@ -240,7 +277,7 @@ def _status_cell(t: TaskView) -> Text:
         return Text("● claimed", style="bold yellow")
     if t.status == "review":
         return Text("◎ review", style="bold magenta")
-    if t.status == "open" and t.blocked_by:
+    if t.blocked:
         return Text("◌ blocked", style="red")
     if t.status == "open":
         return Text("○ ready", style="bold green")
@@ -258,8 +295,8 @@ def _lease_cell(t: TaskView) -> Text:
 
 
 def _who_cell(t: TaskView) -> Text:
-    if t.status == "open" and t.blocked_by:
-        return Text("waits on " + ", ".join(f"#{i}" for i in t.blocked_by), "red")
+    if t.blocked:
+        return Text("waits on " + ", ".join(t.waits_on), "red")
     if t.status == "review":
         if t.reviewer:
             return Text.assemble(
@@ -283,12 +320,14 @@ def render_board(view: BoardView) -> Panel:
         if t.key:
             title.append(f"{t.key} ", style="bold cyan")
         title.append(t.title, style="dim" if t.status in ("done", "abandoned") else "")
+        for sig in t.signals:
+            title.append(f" ⚑ {sig}", style="dim")
         table.add_row(str(t.id), _status_cell(t), _who_cell(t), _lease_cell(t), title)
     if not view.tasks:
         table.add_row("", Text("(no tasks)", style="dim"), "", "", "")
     counts: dict[str, int] = {}
     for t in view.tasks:
-        label = "blocked" if t.status == "open" and t.blocked_by else t.status
+        label = "blocked" if t.blocked else t.status
         counts[label] = counts.get(label, 0) + 1
     summary = "  ".join(f"{k} {v}" for k, v in sorted(counts.items()))
     desc = f" [dim]{view.description}[/]" if view.description else ""

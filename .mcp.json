@@ -13,10 +13,6 @@
       "env": {
         "MSGBOARD_DB": "/path/to/msgboard/msgboard.db"
       }
-    },
-    "msgboard-coord": {
-      "type": "http",
-      "url": "http://127.0.0.1:8765/mcp"
     }
   }
 }

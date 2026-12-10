@@ -7,7 +7,7 @@ import anyio
 import pytest
 from mcp.client import Client
 
-from msgboard import server
+from msgboard import _task_line, server
 from msgboard.board import Board
 
 
@@ -489,3 +489,123 @@ async def test_pause_drain_and_resume_over_mcp(fast_wait_poll: None) -> None:
 def test_instructions_explain_pausing() -> None:
     for word in ("pause_board", "resume_board", "drained"):
         assert word in server.INSTRUCTIONS
+
+
+@pytest.mark.anyio
+async def test_raise_signal_unblocks_signal_dependent_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        assert "raise_signal" in {t.name for t in (await client.list_tools()).tools}
+        api = (
+            await client.call_tool(
+                "post_task", {"agent": "lead", "title": "api", "key": "api"}
+            )
+        ).structured_content["task"]
+        dep = (
+            await client.call_tool(
+                "post_task",
+                {"agent": "lead", "title": "client", "depends_on": ["api:api-ready"]},
+            )
+        ).structured_content["task"]
+        assert dep["ready"] is False
+        assert dep["signal_deps"][0]["signal"] == "api-ready"
+        await client.call_tool("claim_task", {"agent": "w1", "task_id": api["id"]})
+        nothing = (
+            await client.call_tool("claim_next_task", {"agent": "w2"})
+        ).structured_content
+        assert nothing["task"] is None
+
+        raised = (
+            await client.call_tool(
+                "raise_signal",
+                {
+                    "agent": "w1",
+                    "task_id": api["id"],
+                    "name": "api-ready",
+                    "note": "Board.foo() is in",
+                },
+            )
+        ).structured_content
+        assert raised["already_raised"] is False
+        assert raised["task"]["signals"][0]["name"] == "api-ready"
+
+        claimed = (
+            await client.call_tool("claim_next_task", {"agent": "w2"})
+        ).structured_content
+        assert claimed["task"]["id"] == dep["id"]
+        (upstream,) = claimed["dependencies"]
+        assert upstream["signal"] == "api-ready"
+        assert upstream["raised"] is True
+        assert upstream["signal_note"] == "Board.foo() is in"
+        assert any(
+            p["kind"] == "unblocked" and p["task_id"] == dep["id"]
+            for p in claimed["inbox"]
+        )
+
+        refused = (
+            await client.call_tool(
+                "raise_signal",
+                {"agent": "w2", "task_id": api["id"], "name": "other"},
+            )
+        ).structured_content
+        assert "do not hold" in refused["error"]
+
+
+@pytest.mark.anyio
+async def test_wait_for_signal_over_mcp(fast_wait_poll: None) -> None:
+    async with Client(server.mcp) as client:
+        api = (
+            await client.call_tool("post_task", {"agent": "lead", "title": "api"})
+        ).structured_content["task"]
+        await client.call_tool("claim_task", {"agent": "w1", "task_id": api["id"]})
+        waited: dict[str, object] = {}
+
+        async def waiter() -> None:
+            res = await client.call_tool(
+                "wait_for",
+                {
+                    "agent": "w2",
+                    "task_id": api["id"],
+                    "until": "signal",
+                    "signal": "api-ready",
+                    "timeout_s": 5,
+                },
+            )
+            waited.update(res.structured_content)
+
+        with anyio.fail_after(8):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(waiter)
+                await anyio.sleep(0.1)
+                assert not waited
+                await client.call_tool(
+                    "raise_signal",
+                    {"agent": "w1", "task_id": api["id"], "name": "api-ready"},
+                )
+
+        assert waited["satisfied"] is True
+        assert waited["task"]["signals"][0]["name"] == "api-ready"  # type: ignore[index]
+
+        missing = (
+            await client.call_tool(
+                "wait_for", {"agent": "w2", "task_id": api["id"], "until": "signal"}
+            )
+        ).structured_content
+        assert "signal" in missing["error"]
+
+
+def test_instructions_describe_ready_signals() -> None:
+    text = server.INSTRUCTIONS
+    assert "Ready signals" in text
+    for word in ("raise_signal", "key:signal", 'until="signal"', "force"):
+        assert word in text
+
+
+def test_show_line_lists_signal_blockers(tmp_path: Path) -> None:
+    b = Board(tmp_path / "show.db")
+    api = b.post_task("lead", "api", key="api")["task"]
+    other = b.post_task("lead", "other")["task"]
+    dep = b.post_task("lead", "d", depends_on=["api:api-ready", other["id"]])["task"]
+
+    line = _task_line(dep)
+
+    assert f"blocked by #{other['id']},#{api['id']}:api-ready" in line
