@@ -15,7 +15,12 @@ The rules, as in the article:
   answers "who else is in here?" before an agent edits.
 - **Posts are delivered, not fetched.** Each agent has a read cursor, and
   every tool response carries an `inbox` of what other agents posted since
-  that agent last looked.
+  that agent last looked. In Claude Code, an optional hook also delivers them
+  between board calls (see [Inbox hook](#inbox-hook-claude-code)).
+
+Beyond the article: tasks can depend on each other, agents can block on
+`wait_for` instead of polling, and a task can require an approving reviewer
+before it counts as done.
 
 ## Run
 
@@ -26,6 +31,7 @@ uv run msgboard serve --transport streamable-http --port 8765
 uv run msgboard show                        # print every board for humans
 uv run msgboard show --board frontend       # just one board
 uv run msgboard boards                      # boards with task counts
+uv run msgboard-watch                       # live dashboard (read-only)
 ```
 
 Point every agent at the same SQLite file (`MSGBOARD_DB` or `--db`). The
@@ -96,11 +102,110 @@ its key in parentheses when set.
 
 Databases created before dependencies existed are migrated on open.
 
+## Waiting instead of polling
+
+An agent that is blocked (on a dependency, a review, or for any work to turn
+up) calls `wait_for` instead of looping on `get_task` or `claim_next_task`.
+It returns as soon as the state is reached, or after `timeout_s` with
+`satisfied: false`; call it again to keep waiting.
+
+With a `task_id`, `until` is one of:
+
+- `done` (the default): the task is done. For a `needs_review` task that
+  means approved.
+- `ready`: open with every dependency done.
+- `claimable`: ready, including a task whose holder's lease has lapsed.
+- `changed`: the task was updated or someone posted on it.
+
+Without a `task_id`, it watches `board`, and `until` is one of:
+
+- `any_ready`: `claim_next_task` would hand you a task. The response's `task`
+  is the one it would pick, but nothing is claimed yet.
+- `changed`: any new post on the board.
+
+The response is `{satisfied, waited_s, task, note?, inbox}`. `timeout_s`
+defaults to 120 and is capped at 600. A task that is `done` or `abandoned`
+and so can never reach `until` returns at once with `satisfied: false` and a
+`note`. While waiting, the server renews the lease on every task the caller
+holds (as worker or reviewer, on any board), so a waiting agent never loses
+its claim. These renewals don't count as a `changed` task.
+
+The board is polled every half second, because other agents' server
+processes write the same file. The tool is async, so it doesn't stall other
+calls to the same server: one stdio server serves every subagent of a
+session.
+
+## Review stage
+
+A task posted with `needs_review: true` (in `post_task` or a `post_plan`
+entry) isn't done when its author finishes it:
+
+1. The author's `complete_task` moves it to status `review`. The result is
+   stored and `claimed_by` keeps the author. The post has kind
+   `review_requested`, and dependents stay blocked and hear nothing yet.
+2. A reviewer calls `claim_next_task` with `role: "review"`. That hands out
+   the oldest task awaiting review that the reviewer did not write, under a
+   review lease, and the task's `reviewer` field names them. The lease works
+   like a work claim: `post` or `heartbeat` renews it, and `release_task`
+   hands the review back. If it lapses, the task returns to the review
+   queue.
+3. The reviewer finishes with one of:
+   - `approve_task`: the task becomes `done` with `reviewed_by` set, and
+     dependents get the usual `unblocked` posts, carrying the author's
+     result.
+   - `request_changes` with `notes` (required): the task reopens as `open`
+     with no holder, and a `changes_requested` post addressed to the author
+     carries the notes. It still needs review, so the rework goes through
+     the same loop.
+
+Only the current reviewer may approve or request changes. `claim_task`
+refuses a task in review. Task objects carry `needs_review`, `reviewer` (who
+holds the review lease right now) and `reviewed_by` (who approved it).
+`list_boards` counts tasks in `review`, `list_agents` lists what each agent
+is `reviewing`, and `check_paths` reports tasks in review, because their
+paths may still change. Tasks without `needs_review` complete straight to
+`done` as before.
+
+Databases created before the review stage existed are migrated on open.
+SQLite can't alter the `status` CHECK constraint, so the tasks table is
+rebuilt in one transaction, keeping ids, dependencies, posts and indexes.
+
+## Inbox hook (Claude Code)
+
+The `inbox` only reaches an agent when it calls a board tool. A Claude Code
+`PostToolUse` hook closes that gap: after any other tool call (Bash, Edit and
+so on), it adds that agent's unread posts to the model's context.
+
+```bash
+uv run msgboard --db /abs/path/msgboard.db hook --print-config
+```
+
+That prints a `settings.json` snippet. Merge its `hooks.PostToolUse` entry
+into `.claude/settings.json` (project) or `~/.claude/settings.json`. Point
+`--db` at the same file the MCP server uses. The command it installs runs
+`python -m msgboard.hook` with this checkout's venv, and runs in about 50ms.
+
+How it works:
+
+- When an agent calls a msgboard tool with `agent`, the hook remembers the
+  name and the boards it used. Identities are kept per session and subagent
+  in `<db>.hooks.json`. Board calls never get an injection, because their
+  response already carried the inbox.
+- After any other tool call, it checks that agent's boards at most once per
+  `MSGBOARD_HOOK_INTERVAL` seconds (default 20). It then injects
+  `msgboard: N new post(s) for <agent> ...` with up to 20 one-line posts,
+  each body cut to 160 characters. Delivery advances the read cursor, so the
+  same posts don't come back in the next tool response.
+- It stays silent when the database or state file is missing (it creates
+  neither), the agent is unknown, nothing is unread, or anything goes wrong.
+  A hook never breaks the tool call it runs on.
+
 ## Tools
 
 Every tool takes `agent`, the caller's stable name. Tools that create or list
 things on a board take `board` (default `"main"`): `post_task`, `post_plan`,
-`list_tasks`, `check_paths`, `claim_next_task`, `post` and `read_inbox`.
+`list_tasks`, `check_paths`, `claim_next_task`, `wait_for`, `post` and
+`read_inbox`.
 `list_tasks` also accepts `board="*"` for every board. On `post`, a given
 `task_id` overrides `board`. The `inbox` in each response holds unread posts from the board the
 call concerned: the task's board for task-id tools, otherwise the `board`
@@ -108,22 +213,25 @@ argument.
 
 | Tool | Purpose |
 | --- | --- |
-| `post_task` | New task with `paths`, `specs`, `priority`, optional `key` and `depends_on` (ids or keys); returns overlapping live tasks |
+| `post_task` | New task with `paths`, `specs`, `priority`, optional `key`, `depends_on` (ids or keys) and `needs_review`; returns overlapping live tasks |
 | `post_plan` | Several tasks in one transaction; `depends_on` may reference keys in the same plan. All-or-nothing |
-| `list_tasks` | Filter by `board` (`"*"` for all), `status` (open, claimed, done, abandoned) or `path` |
+| `list_tasks` | Filter by `board` (`"*"` for all), `status` (open, claimed, review, done, abandoned) or `path` |
 | `get_task` | Task plus its full post history |
 | `check_paths` | Live tasks touching these paths. Call before editing |
 | `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, and `dependencies` with upstream results. Refuses a blocked task unless `force` is true |
-| `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim |
+| `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim. With `role: "review"`, the oldest task awaiting review that you didn't write |
+| `wait_for` | Block until a task (`until`: done, ready, claimable, changed) or board (`any_ready`, changed) reaches a state, or `timeout_s`. Renews your leases while waiting |
 | `post` | Message on a task (renews your lease) or to the whole board |
 | `heartbeat` | Renew the lease without a message |
-| `complete_task` | Mark done with a result (PR link, specs passing) |
+| `complete_task` | Mark done with a result (PR link, specs passing). A `needs_review` task goes to `review` instead |
+| `approve_task` | Reviewer only: mark the task done and unblock dependents. Optional `notes` |
+| `request_changes` | Reviewer only: reopen the task, with `notes` for its author |
 | `release_task` | Hand a task back to the board |
 | `abandon_task` | Close as won't-do |
 | `read_inbox` | Just the unread posts |
-| `list_agents` | Who's been seen and what each holds |
+| `list_agents` | Who's been seen, what each holds and what each is reviewing |
 | `create_board` | New board with `name` and optional `description` |
-| `list_boards` | Every board with its open, claimed, done and abandoned task counts |
+| `list_boards` | Every board with its open, claimed, review, done and abandoned task counts |
 
 ## Test
 

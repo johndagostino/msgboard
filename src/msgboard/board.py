@@ -17,8 +17,9 @@ import fnmatch
 import json
 import re
 import sqlite3
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -30,18 +31,27 @@ ALL_BOARDS: str = "*"
 BOARD_NAME_RE: re.Pattern[str] = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TASK_KEY_RE: re.Pattern[str] = BOARD_NAME_RE
 PLAN_FIELDS: frozenset[str] = frozenset(
-    {"title", "body", "paths", "specs", "priority", "key", "depends_on"}
+    {"title", "body", "paths", "specs", "priority", "key", "depends_on", "needs_review"}
 )
+CLAIM_ROLES: frozenset[str] = frozenset({"work", "review"})
+WAIT_TASK_STATES: frozenset[str] = frozenset({"done", "ready", "claimable", "changed"})
+WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed"})
+MAX_WAIT_SECONDS: float = 600.0
+MIN_POLL_SECONDS: float = 0.01
+WAIT_RENEW_EVERY_S: float = 30.0
 
-SCHEMA: str = """
-CREATE TABLE IF NOT EXISTS tasks (
+# {name} lets the migration build a replacement table to swap in.
+# A task in 'review' keeps its author in claimed_by; `reviewer` holds the
+# review lease (NULL while it waits for one) and `reviewed_by` the approver.
+TASKS_TABLE: str = """
+CREATE TABLE IF NOT EXISTS {name} (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     title         TEXT NOT NULL,
     body          TEXT NOT NULL DEFAULT '',
     specs         TEXT NOT NULL DEFAULT '[]',
     paths         TEXT NOT NULL DEFAULT '[]',
     status        TEXT NOT NULL DEFAULT 'open'
-                  CHECK (status IN ('open', 'claimed', 'done', 'abandoned')),
+                  CHECK (status IN ('open', 'claimed', 'review', 'done', 'abandoned')),
     priority      INTEGER NOT NULL DEFAULT 0,
     board         TEXT NOT NULL DEFAULT 'main',
     key           TEXT,
@@ -50,9 +60,38 @@ CREATE TABLE IF NOT EXISTS tasks (
     lease_expires REAL,
     result        TEXT,
     created_at    REAL NOT NULL,
-    updated_at    REAL NOT NULL
+    updated_at    REAL NOT NULL,
+    needs_review  INTEGER NOT NULL DEFAULT 0,
+    reviewer      TEXT,
+    reviewed_by   TEXT
 );
-CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status);
+"""
+TASK_COLUMNS: tuple[str, ...] = (
+    "id",
+    "title",
+    "body",
+    "specs",
+    "paths",
+    "status",
+    "priority",
+    "board",
+    "key",
+    "created_by",
+    "claimed_by",
+    "lease_expires",
+    "result",
+    "created_at",
+    "updated_at",
+    "needs_review",
+    "reviewer",
+    "reviewed_by",
+)
+TASKS_STATUS_INDEX: str = "CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status)"
+
+SCHEMA: str = (
+    TASKS_TABLE.format(name="tasks")
+    + TASKS_STATUS_INDEX
+    + """;
 
 CREATE TABLE IF NOT EXISTS posts (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -94,6 +133,7 @@ CREATE TABLE IF NOT EXISTS task_deps (
 );
 CREATE INDEX IF NOT EXISTS task_deps_upstream ON task_deps (depends_on_id);
 """
+)
 
 BOARD_INDEXES: str = """
 CREATE INDEX IF NOT EXISTS tasks_board_status ON tasks (board, status);
@@ -128,6 +168,9 @@ class Task:
     dependents: list[int] = field(default_factory=list)
     blocked_by: list[dict[str, Any]] = field(default_factory=list)
     ready: bool = field(default=False)
+    needs_review: bool = field(default=False)
+    reviewer: str | None = field(default=None)
+    reviewed_by: str | None = field(default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -220,15 +263,22 @@ class Board:
         self.db_path = str(db_path)
         self.lease_seconds = lease_seconds
         self._clock = clock
+        # MCP runs sync tools in worker threads that share this connection;
+        # serialize transactions so one thread's BEGIN never lands inside
+        # another's.
+        self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             self.db_path, timeout=30, isolation_level=None, check_same_thread=False
         )
         self._conn.row_factory = sqlite3.Row
         # WAL lets many agent processes share one board file.
         self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        # Foreign keys go on after migrating: rebuilding the tasks table drops
+        # the table posts and task_deps reference, and the pragma can't be
+        # changed inside the migration's transaction.
         self._migrate()
+        self._conn.execute("PRAGMA foreign_keys=ON")
 
     def close(self) -> None:
         self._conn.close()
@@ -254,6 +304,8 @@ class Board:
                 )
             if "key" not in self._columns("tasks"):
                 conn.execute("ALTER TABLE tasks ADD COLUMN key TEXT")
+            if not self._allows_review(conn):
+                self._rebuild_tasks(conn)
             for stmt in BOARD_INDEXES.strip().splitlines():
                 conn.execute(stmt)
             conn.execute(
@@ -262,16 +314,40 @@ class Board:
                 (DEFAULT_BOARD, self._now()),
             )
 
+    @staticmethod
+    def _allows_review(conn: sqlite3.Connection) -> bool:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks'"
+        ).fetchone()
+        return row is not None and "'review'" in row["sql"]
+
+    def _rebuild_tasks(self, conn: sqlite3.Connection) -> None:
+        """Swap in a tasks table whose status CHECK allows 'review'.
+
+        SQLite can't alter a CHECK constraint, so build the new table, copy
+        every row (ids kept, so posts and task_deps stay valid), drop the old
+        one, rename, and recreate its indexes. Runs with foreign keys off.
+        """
+        conn.execute("DROP TABLE IF EXISTS tasks_rebuild")
+        conn.execute(TASKS_TABLE.format(name="tasks_rebuild"))
+        have = self._columns("tasks")
+        cols = ", ".join(c for c in TASK_COLUMNS if c in have)
+        conn.execute(f"INSERT INTO tasks_rebuild ({cols}) SELECT {cols} FROM tasks")
+        conn.execute("DROP TABLE tasks")
+        conn.execute("ALTER TABLE tasks_rebuild RENAME TO tasks")
+        conn.execute(TASKS_STATUS_INDEX)
+
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         # IMMEDIATE takes the write lock up front so claim races are serialized.
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self._conn
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        self._conn.execute("COMMIT")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
 
     def _now(self) -> float:
         return float(self._clock())
@@ -297,6 +373,26 @@ class Board:
                 f"lease held by {row['claimed_by']} lapsed",
                 row["board"],
             )
+        # A lapsed review lease puts the task back in the review queue.
+        expired_reviews = conn.execute(
+            "SELECT id, reviewer, board FROM tasks WHERE status = 'review' "
+            "AND reviewer IS NOT NULL AND lease_expires < ?",
+            (now,),
+        ).fetchall()
+        for row in expired_reviews:
+            conn.execute(
+                "UPDATE tasks SET reviewer = NULL, lease_expires = NULL, "
+                "updated_at = ? WHERE id = ?",
+                (now, row["id"]),
+            )
+            self._add_post(
+                conn,
+                row["id"],
+                "board",
+                "lapsed",
+                f"review lease held by {row['reviewer']} lapsed",
+                row["board"],
+            )
 
     def _touch_agent(self, conn: sqlite3.Connection, agent: str) -> None:
         conn.execute(
@@ -309,7 +405,7 @@ class Board:
         lease = row["lease_expires"]
         remaining = (
             max(0, int(lease - self._now()))
-            if lease is not None and row["status"] == "claimed"
+            if lease is not None and row["status"] in ("claimed", "review")
             else None
         )
         deps = self._conn.execute(
@@ -352,6 +448,9 @@ class Board:
             dependents=dependents,
             blocked_by=blocked_by,
             ready=row["status"] == "open" and not blocked_by,
+            needs_review=bool(row["needs_review"]),
+            reviewer=row["reviewer"],
+            reviewed_by=row["reviewed_by"],
         )
 
     def _get(self, conn: sqlite3.Connection, task_id: int) -> Task:
@@ -384,6 +483,13 @@ class Board:
         )
         return _rowid(cur)
 
+    @staticmethod
+    def _holds(task: Task, agent: str) -> bool:
+        """Whether ``agent`` holds the task's current lease (work or review)."""
+        if task.status == "claimed":
+            return task.claimed_by == agent
+        return task.status == "review" and task.reviewer == agent
+
     def _renew(self, conn: sqlite3.Connection, task_id: int) -> float:
         expires = self._now() + self.lease_seconds
         conn.execute(
@@ -400,7 +506,8 @@ class Board:
         board: str,
     ) -> list[dict[str, Any]]:
         rows = conn.execute(
-            "SELECT * FROM tasks WHERE board = ? AND status IN ('open', 'claimed')",
+            "SELECT * FROM tasks WHERE board = ? "
+            "AND status IN ('open', 'claimed', 'review')",
             (board,),
         ).fetchall()
         hits: list[dict[str, Any]] = []
@@ -460,6 +567,7 @@ class Board:
         specs: list[str],
         priority: int,
         key: str | None,
+        needs_review: bool = False,
     ) -> int:
         if key is not None:
             validate_task_key(key)
@@ -474,8 +582,8 @@ class Board:
         now = self._now()
         cur = conn.execute(
             "INSERT INTO tasks (title, body, specs, paths, priority, board, key, "
-            "created_by, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "needs_review, created_by, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 title,
                 body,
@@ -484,6 +592,7 @@ class Board:
                 priority,
                 board,
                 key,
+                int(needs_review),
                 author,
                 now,
                 now,
@@ -595,6 +704,7 @@ class Board:
                 "SELECT b.name, b.description, b.created_at, "
                 "COALESCE(SUM(t.status = 'open'), 0) AS open, "
                 "COALESCE(SUM(t.status = 'claimed'), 0) AS claimed, "
+                "COALESCE(SUM(t.status = 'review'), 0) AS review, "
                 "COALESCE(SUM(t.status = 'done'), 0) AS done, "
                 "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned "
                 "FROM boards b LEFT JOIN tasks t ON t.board = b.name "
@@ -613,6 +723,7 @@ class Board:
         board: str = DEFAULT_BOARD,
         key: str | None = None,
         depends_on: list[int | str] | None = None,
+        needs_review: bool = False,
     ) -> dict[str, Any]:
         paths = [_norm(p) for p in (paths or []) if _norm(p)]
         specs = specs or []
@@ -621,7 +732,16 @@ class Board:
             self._expire_leases(conn)
             self._touch_agent(conn, author)
             task_id = self._insert_task(
-                conn, author, board, title, body, paths, specs, priority, key
+                conn,
+                author,
+                board,
+                title,
+                body,
+                paths,
+                specs,
+                priority,
+                key,
+                needs_review,
             )
             self._add_deps(conn, task_id, depends_on or [], board)
             self._check_cycles(conn, [task_id])
@@ -669,6 +789,7 @@ class Board:
                         list(spec.get("specs") or []),
                         int(spec.get("priority") or 0),
                         spec.get("key"),
+                        bool(spec.get("needs_review", False)),
                     )
                 )
             for task_id, spec in zip(ids, tasks, strict=True):
@@ -739,6 +860,11 @@ class Board:
             task = self._get(conn, task_id)
             if task.status in ("done", "abandoned"):
                 raise BoardError(f"task {task_id} is {task.status}")
+            if task.status == "review":
+                raise BoardError(
+                    f"task {task_id} is awaiting review; reviewers take it with "
+                    "claim_next_task(role='review')"
+                )
             if task.status == "claimed" and task.claimed_by != agent:
                 raise BoardError(
                     f"task {task_id} is claimed by {task.claimed_by} "
@@ -771,35 +897,89 @@ class Board:
                 ),
             }
 
+    def _next_ready(
+        self, conn: sqlite3.Connection, agent: str, avoid_overlaps: bool, board: str
+    ) -> Task | None:
+        rows = conn.execute(
+            "SELECT * FROM tasks WHERE board = ? AND status = 'open' "
+            "ORDER BY priority DESC, id",
+            (board,),
+        ).fetchall()
+        for task in (self._task(r) for r in rows):
+            if not task.ready:
+                continue
+            busy = [
+                o
+                for o in self._live_overlaps(conn, task.paths, task.id, board)
+                if o["status"] == "claimed" and o["claimed_by"] != agent
+            ]
+            if not busy or not avoid_overlaps:
+                return task
+        return None
+
     def claim_next(
-        self, agent: str, avoid_overlaps: bool = True, board: str = DEFAULT_BOARD
+        self,
+        agent: str,
+        avoid_overlaps: bool = True,
+        board: str = DEFAULT_BOARD,
+        role: str = "work",
     ) -> dict[str, Any] | None:
         """Claim the board's highest-priority open task, preferring ones that
-        don't overlap with tasks other agents have claimed on that board."""
+        don't overlap with tasks other agents have claimed on that board.
+
+        role='review' instead takes the oldest task awaiting review that
+        ``agent`` did not write, and holds it under a review lease.
+        """
+        if role not in CLAIM_ROLES:
+            raise BoardError(f"invalid role {role!r}; use one of {sorted(CLAIM_ROLES)}")
+        if role == "review":
+            return self._claim_review(agent, board)
         with self._tx() as conn:
             self._require_board(conn, board)
             self._expire_leases(conn)
-            rows = conn.execute(
-                "SELECT * FROM tasks WHERE board = ? AND status = 'open' "
-                "ORDER BY priority DESC, id",
-                (board,),
-            ).fetchall()
-            candidates = [self._task(r) for r in rows]
-            chosen: Task | None = None
-            for task in candidates:
-                if not task.ready:
-                    continue
-                busy = [
-                    o
-                    for o in self._live_overlaps(conn, task.paths, task.id, board)
-                    if o["status"] == "claimed" and o["claimed_by"] != agent
-                ]
-                if not busy or not avoid_overlaps:
-                    chosen = task
-                    break
+            chosen = self._next_ready(conn, agent, avoid_overlaps, board)
         if chosen is None:
             return None
         return self.claim(agent, chosen.id)
+
+    def _claim_review(self, agent: str, board: str) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            self._require_board(conn, board)
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            row = conn.execute(
+                "SELECT * FROM tasks WHERE board = ? AND status = 'review' "
+                "AND reviewer IS NULL AND COALESCE(claimed_by, '') != ? "
+                "ORDER BY updated_at, id LIMIT 1",
+                (board, agent),
+            ).fetchone()
+            if row is None:
+                return None
+            task_id: int = row["id"]
+            now = self._now()
+            conn.execute(
+                "UPDATE tasks SET reviewer = ?, lease_expires = ?, updated_at = ? "
+                "WHERE id = ?",
+                (agent, now + self.lease_seconds, now, task_id),
+            )
+            self._add_post(
+                conn,
+                task_id,
+                agent,
+                "review_claim",
+                f"{agent} is reviewing (author {row['claimed_by']})",
+                board,
+            )
+            task = self._get(conn, task_id)
+            return {
+                "task": task.to_dict(),
+                "role": "review",
+                "lease_seconds": self.lease_seconds,
+                "dependencies": self._dependencies(conn, task_id),
+                "overlapping_tasks": self._live_overlaps(
+                    conn, task.paths, task_id, task.board
+                ),
+            }
 
     def post(
         self,
@@ -821,7 +1001,7 @@ class Board:
             if task_id is not None:
                 task = self._get(conn, task_id)
                 board = task.board
-                if task.status == "claimed" and task.claimed_by == agent:
+                if self._holds(task, agent):
                     renewed = self._renew(conn, task_id)
             else:
                 self._require_board(conn, board)
@@ -838,10 +1018,11 @@ class Board:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
             task = self._get(conn, task_id)
-            if task.status != "claimed" or task.claimed_by != agent:
+            if not self._holds(task, agent):
                 raise BoardError(
                     f"you do not hold task {task_id} (status {task.status}, "
-                    f"claimed_by {task.claimed_by}); claim it again"
+                    f"claimed_by {task.claimed_by}, reviewer {task.reviewer}); "
+                    "claim it again"
                 )
             self._renew(conn, task_id)
         return {"task_id": task_id, "lease_expires_in_s": self.lease_seconds}
@@ -860,59 +1041,338 @@ class Board:
             now = self._now()
             conn.execute(
                 "UPDATE tasks SET status = ?, claimed_by = ?, lease_expires = NULL, "
-                "result = ?, updated_at = ? WHERE id = ?",
+                "reviewer = NULL, result = ?, updated_at = ? WHERE id = ?",
                 (status, agent if status == "done" else None, text, now, task_id),
             )
             self._add_post(conn, task_id, agent, kind, text, task.board)
-            label = task.key or task.title
-            for dep_id in task.dependents:
-                if status == "done":
-                    still = self._get(conn, dep_id).blocked_by
-                    tail = (
-                        " - still blocked by " + ", ".join(f"#{b['id']}" for b in still)
-                        if still
-                        else " - now ready"
-                    )
-                    self._add_post(
-                        conn,
-                        dep_id,
-                        "board",
-                        "unblocked",
-                        f"dependency #{task_id} ({label}) done: {text}{tail}",
-                        task.board,
-                    )
-                else:
-                    self._add_post(
-                        conn,
-                        dep_id,
-                        "board",
-                        "blocked",
-                        f"dependency #{task_id} ({label}) abandoned: {text} "
-                        "- needs a decision",
-                        task.board,
-                    )
+            self._notify_dependents(conn, task, status, text)
             return self._get(conn, task_id).to_dict()
 
+    def _notify_dependents(
+        self, conn: sqlite3.Connection, task: Task, status: str, text: str
+    ) -> None:
+        label = task.key or task.title
+        for dep_id in task.dependents:
+            if status == "done":
+                still = self._get(conn, dep_id).blocked_by
+                tail = (
+                    " - still blocked by " + ", ".join(f"#{b['id']}" for b in still)
+                    if still
+                    else " - now ready"
+                )
+                self._add_post(
+                    conn,
+                    dep_id,
+                    "board",
+                    "unblocked",
+                    f"dependency #{task.id} ({label}) done: {text}{tail}",
+                    task.board,
+                )
+            else:
+                self._add_post(
+                    conn,
+                    dep_id,
+                    "board",
+                    "blocked",
+                    f"dependency #{task.id} ({label}) abandoned: {text} "
+                    "- needs a decision",
+                    task.board,
+                )
+
     def complete(self, agent: str, task_id: int, result: str) -> dict[str, Any]:
-        return self._finish(agent, task_id, "done", "done", result)
+        """Mark a task done, or for a needs_review task, hand it to review.
+
+        A task going to review keeps its author in claimed_by and stores the
+        result; its dependents stay blocked until a reviewer approves.
+        """
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            task = self._get(conn, task_id)
+        if task.status == "review":
+            raise BoardError(
+                f"task {task_id} is already awaiting review; a reviewer approves it"
+            )
+        if not task.needs_review:
+            return self._finish(agent, task_id, "done", "done", result)
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+            if task.status in ("done", "abandoned"):
+                raise BoardError(f"task {task_id} is already {task.status}")
+            if task.status == "review":
+                raise BoardError(f"task {task_id} is already awaiting review")
+            if task.status == "claimed" and task.claimed_by != agent:
+                raise BoardError(f"task {task_id} is claimed by {task.claimed_by}")
+            conn.execute(
+                "UPDATE tasks SET status = 'review', claimed_by = ?, "
+                "lease_expires = NULL, reviewer = NULL, result = ?, updated_at = ? "
+                "WHERE id = ?",
+                (agent, result, self._now(), task_id),
+            )
+            self._add_post(conn, task_id, agent, "review_requested", result, task.board)
+            return self._get(conn, task_id).to_dict()
+
+    def _reviewing(self, conn: sqlite3.Connection, agent: str, task_id: int) -> Task:
+        task = self._get(conn, task_id)
+        if task.status != "review":
+            raise BoardError(f"task {task_id} is {task.status}, not in review")
+        if task.reviewer != agent:
+            who = task.reviewer or "nobody"
+            raise BoardError(
+                f"task {task_id} is being reviewed by {who}, not {agent}; take a "
+                "review with claim_next_task(role='review')"
+            )
+        return task
+
+    def approve(self, agent: str, task_id: int, notes: str = "") -> dict[str, Any]:
+        """The current reviewer approves: the task is done and its dependents
+        hear they are unblocked."""
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._reviewing(conn, agent, task_id)
+            conn.execute(
+                "UPDATE tasks SET status = 'done', reviewer = NULL, reviewed_by = ?, "
+                "lease_expires = NULL, updated_at = ? WHERE id = ?",
+                (agent, self._now(), task_id),
+            )
+            self._add_post(
+                conn, task_id, agent, "approved", notes or "approved", task.board
+            )
+            result = task.result or ""
+            self._notify_dependents(
+                conn, task, "done", f"{result} (approved by {agent})"
+            )
+            return self._get(conn, task_id).to_dict()
+
+    def request_changes(self, agent: str, task_id: int, notes: str) -> dict[str, Any]:
+        """The current reviewer sends the task back: it reopens for any agent
+        (its author is told through the post), with the reviewer's notes."""
+        if not notes.strip():
+            raise BoardError("request_changes needs notes saying what to change")
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._reviewing(conn, agent, task_id)
+            conn.execute(
+                "UPDATE tasks SET status = 'open', claimed_by = NULL, reviewer = NULL, "
+                "lease_expires = NULL, updated_at = ? WHERE id = ?",
+                (self._now(), task_id),
+            )
+            self._add_post(
+                conn,
+                task_id,
+                agent,
+                "changes_requested",
+                f"changes requested for {task.claimed_by}: {notes}",
+                task.board,
+            )
+            return self._get(conn, task_id).to_dict()
 
     def release(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
         """Give a task back to the board so another agent can pick it up."""
         with self._tx() as conn:
             self._expire_leases(conn)
             task = self._get(conn, task_id)
-            if task.status != "claimed" or task.claimed_by != agent:
+            if not self._holds(task, agent):
                 raise BoardError(f"you do not hold task {task_id}")
-            conn.execute(
-                "UPDATE tasks SET status = 'open', claimed_by = NULL, "
-                "lease_expires = NULL, updated_at = ? WHERE id = ?",
-                (self._now(), task_id),
-            )
+            if task.status == "review":
+                # Back to the review queue for another reviewer.
+                conn.execute(
+                    "UPDATE tasks SET reviewer = NULL, lease_expires = NULL, "
+                    "updated_at = ? WHERE id = ?",
+                    (self._now(), task_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE tasks SET status = 'open', claimed_by = NULL, "
+                    "lease_expires = NULL, updated_at = ? WHERE id = ?",
+                    (self._now(), task_id),
+                )
             self._add_post(conn, task_id, agent, "release", reason, task.board)
             return self._get(conn, task_id).to_dict()
 
     def abandon(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
         return self._finish(agent, task_id, "abandoned", "abandon", reason)
+
+    def _wait_probe(
+        self, agent: str, task_id: int | None, board: str, until: str
+    ) -> tuple[Any, Task | None]:
+        """One read of the state a wait watches: a change marker and a task."""
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            if task_id is not None:
+                task = self._get(conn, task_id)
+                count: int = conn.execute(
+                    "SELECT COUNT(*) FROM posts WHERE task_id = ?", (task_id,)
+                ).fetchone()[0]
+                return (task.updated_at, count), task
+            self._require_board(conn, board)
+            if until == "any_ready":
+                return None, self._next_ready(conn, agent, True, board)
+            max_id: int = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM posts WHERE board = ?", (board,)
+            ).fetchone()[0]
+            return max_id, None
+
+    def _renew_held(self, agent: str) -> list[int]:
+        """Renew every lease ``agent`` holds, on any board.
+
+        Only lease_expires moves (not updated_at), so a waiter renewing its own
+        task does not count as a change to it.
+        """
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            held_where = (
+                "(status = 'claimed' AND claimed_by = ?) "
+                "OR (status = 'review' AND reviewer = ?)"
+            )
+            held = [
+                r[0]
+                for r in conn.execute(
+                    f"SELECT id FROM tasks WHERE {held_where}", (agent, agent)
+                )
+            ]
+            conn.execute(
+                f"UPDATE tasks SET lease_expires = ? WHERE {held_where}",
+                (self._now() + self.lease_seconds, agent, agent),
+            )
+        return held
+
+    def wait_steps(
+        self,
+        agent: str,
+        *,
+        task_id: int | None = None,
+        board: str = DEFAULT_BOARD,
+        until: str = "done",
+        timeout_s: float = 120,
+        poll_s: float = 0.5,
+    ) -> Generator[float, None, dict[str, Any]]:
+        """The wait_for loop as a generator, so sync and async callers can
+        drive it with their own sleep.
+
+        Validates arguments now; each ``next()`` polls the DB once and yields
+        how long to sleep before the next poll. The generator's return value
+        is the wait_for result.
+        """
+        if task_id is not None:
+            if until not in WAIT_TASK_STATES:
+                raise BoardError(
+                    f"invalid until {until!r} for a task wait; use one of "
+                    f"{sorted(WAIT_TASK_STATES)}"
+                )
+        elif until not in WAIT_BOARD_STATES:
+            raise BoardError(
+                f"invalid until {until!r} for a board wait (no task_id); use one "
+                f"of {sorted(WAIT_BOARD_STATES)}"
+            )
+        timeout = min(max(float(timeout_s), 0.0), MAX_WAIT_SECONDS)
+        poll = max(float(poll_s), MIN_POLL_SECONDS)
+        # Fail fast on a missing task or board.
+        self._wait_probe(agent, task_id, board, until)
+        return self._wait_gen(agent, task_id, board, until, timeout, poll)
+
+    def _wait_gen(
+        self,
+        agent: str,
+        task_id: int | None,
+        board: str,
+        until: str,
+        timeout: float,
+        poll: float,
+    ) -> Generator[float, None, dict[str, Any]]:
+        start = self._now()
+        baseline, _ = self._wait_probe(agent, task_id, board, until)
+        renew_every = min(WAIT_RENEW_EVERY_S, self.lease_seconds / 3)
+        last_renew = start
+        self._renew_held(agent)
+        while True:
+            marker, task = self._wait_probe(agent, task_id, board, until)
+            satisfied = self._wait_satisfied(agent, until, baseline, marker, task)
+            note: str | None = None
+            if (
+                not satisfied
+                and task_id is not None
+                and task is not None
+                and until != "changed"
+                and task.status in ("done", "abandoned")
+            ):
+                note = f"task {task_id} is {task.status}; it will never be {until}"
+            now = self._now()
+            elapsed = now - start
+            if satisfied or note is not None or elapsed >= timeout:
+                self._renew_held(agent)
+                result: dict[str, Any] = {
+                    "satisfied": satisfied,
+                    "waited_s": round(elapsed, 3),
+                    "task": task.to_dict() if task is not None else None,
+                }
+                if note is not None:
+                    result["note"] = note
+                elif not satisfied:
+                    result["note"] = f"timed out after {round(elapsed, 3)}s"
+                return result
+            if now - last_renew >= renew_every:
+                self._renew_held(agent)
+                last_renew = now
+            yield max(
+                min(poll, timeout - elapsed, last_renew + renew_every - now),
+                MIN_POLL_SECONDS,
+            )
+
+    @staticmethod
+    def _wait_satisfied(
+        agent: str, until: str, baseline: Any, marker: Any, task: Task | None
+    ) -> bool:
+        if until == "changed":
+            return marker != baseline
+        if until == "any_ready":
+            return task is not None
+        if task is None:
+            return False
+        if until == "done":
+            return task.status == "done"
+        if until == "ready":
+            return task.ready
+        # claimable: probing expired lapsed leases, which reopens them.
+        return task.ready or (task.status == "claimed" and task.claimed_by == agent)
+
+    def wait_for(
+        self,
+        agent: str,
+        *,
+        task_id: int | None = None,
+        board: str = DEFAULT_BOARD,
+        until: str = "done",
+        timeout_s: float = 120,
+        poll_s: float = 0.5,
+        sleep: Callable[[float], None] = time.sleep,
+    ) -> dict[str, Any]:
+        """Block until a task (task_id given) or a board reaches a state.
+
+        Task states: done | ready (open and unblocked) | claimable (ready, or
+        its lease lapsed) | changed (updated or posted on). Board states:
+        any_ready (claim_next would hand this agent a task) | changed (any new
+        post). Returns {"satisfied", "waited_s", "task"}. Renews the leases
+        ``agent`` holds while it waits.
+        """
+        steps = self.wait_steps(
+            agent,
+            task_id=task_id,
+            board=board,
+            until=until,
+            timeout_s=timeout_s,
+            poll_s=poll_s,
+        )
+        while True:
+            try:
+                delay = next(steps)
+            except StopIteration as stop:
+                return stop.value
+            sleep(delay)
 
     def unread(
         self, agent: str, limit: int = 50, board: str = DEFAULT_BOARD
@@ -977,16 +1437,21 @@ class Board:
         rows = self._conn.execute(
             "SELECT a.name, a.last_seen_at, "
             "(SELECT GROUP_CONCAT(id) FROM tasks t WHERE t.claimed_by = a.name "
-            " AND t.status = 'claimed') AS holding "
+            " AND t.status = 'claimed') AS holding, "
+            "(SELECT GROUP_CONCAT(id) FROM tasks t WHERE t.reviewer = a.name "
+            " AND t.status = 'review') AS reviewing "
             "FROM agents a ORDER BY a.last_seen_at DESC"
         ).fetchall()
+
+        def ids(raw: str | None) -> list[int]:
+            return [int(x) for x in raw.split(",")] if raw else []
+
         return [
             {
                 "name": r["name"],
                 "last_seen_s_ago": int(self._now() - r["last_seen_at"]),
-                "holding": [int(x) for x in r["holding"].split(",")]
-                if r["holding"]
-                else [],
+                "holding": ids(r["holding"]),
+                "reviewing": ids(r["reviewing"]),
             }
             for r in rows
         ]

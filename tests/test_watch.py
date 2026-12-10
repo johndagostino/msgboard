@@ -110,3 +110,31 @@ def test_missing_database_is_not_created(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError):
         connect_readonly(db)
     assert not db.exists()
+
+
+def test_review_status_and_reviewer_are_shown(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db, lease_seconds=300)
+    waiting = board.post_task("lead", "awaiting review", needs_review=True)["task"]
+    held = board.post_task("lead", "under review", needs_review=True)["task"]
+    for t in (held, waiting):
+        board.claim("author", t["id"])
+        board.complete("author", t["id"], "ok")
+    board.claim_next("rev", role="review")
+    board.close()
+
+    snap = snapshot(connect_readonly(db))
+
+    (main,) = snap.boards
+    by_id = {t.id: t for t in main.tasks}
+    assert by_id[held["id"]].status == "review"
+    assert by_id[held["id"]].reviewer == "rev"
+    assert 0 < (by_id[held["id"]].lease_remaining_s or 0) <= 300
+    assert by_id[waiting["id"]].reviewer is None
+    assert {a["name"]: a["reviewing"] for a in snap.agents}["rev"] == [held["id"]]
+    out = _text(render(snap, str(db)))
+    assert "◎ review" in out
+    assert "rev reviewing" in out
+    assert "needs a reviewer" in out
+    assert f"review #{held['id']}" in out
+    assert "review 2" in out

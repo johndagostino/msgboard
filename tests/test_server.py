@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
+import anyio
 import pytest
 from mcp.client import Client
 
@@ -245,4 +247,202 @@ async def test_completing_dependency_notifies_dependent_claimer() -> None:
 def test_instructions_mention_dependencies() -> None:
     text = server.INSTRUCTIONS
     for word in ("key", "depends_on", "post_plan", "force", "ready"):
+        assert word in text
+
+
+@pytest.fixture
+def fast_wait_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server, "WAIT_POLL_S", 0.02)
+
+
+@pytest.mark.anyio
+async def test_wait_for_does_not_block_other_tool_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A long poll interval: if the wait slept on the event loop's thread, the
+    # calls below would stall for up to a full interval.
+    monkeypatch.setattr(server, "WAIT_POLL_S", 1.0)
+    async with Client(server.mcp) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert "wait_for" in names
+        task = (
+            await client.call_tool("post_task", {"agent": "lead", "title": "core"})
+        ).structured_content["task"]
+        await client.call_tool("claim_task", {"agent": "w1", "task_id": task["id"]})
+
+        waited: dict[str, object] = {}
+        other_call_took: list[float] = []
+
+        async def waiter() -> None:
+            res = await client.call_tool(
+                "wait_for",
+                {"agent": "w2", "task_id": task["id"], "timeout_s": 10},
+            )
+            waited.update(res.structured_content)
+
+        with anyio.fail_after(8):
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(waiter)
+                await anyio.sleep(0.3)
+                assert not waited, "wait_for returned before the task was done"
+                start = time.monotonic()
+                listed = await client.call_tool("list_tasks", {"agent": "w1"})
+                assert listed.structured_content["tasks"][0]["id"] == task["id"]
+                await client.call_tool(
+                    "complete_task",
+                    {"agent": "w1", "task_id": task["id"], "result": "landed"},
+                )
+                other_call_took.append(time.monotonic() - start)
+
+        assert other_call_took[0] < 0.5
+        assert waited["satisfied"] is True
+        assert waited["task"]["result"] == "landed"  # type: ignore[index]
+        assert any(p["body"] == "landed" for p in waited["inbox"])  # type: ignore[union-attr]
+
+
+@pytest.mark.anyio
+async def test_wait_for_board_any_ready_and_timeout_over_mcp(
+    fast_wait_poll: None,
+) -> None:
+    async with Client(server.mcp) as client:
+        await client.call_tool("create_board", {"agent": "lead", "name": "ui"})
+        empty = (
+            await client.call_tool(
+                "wait_for",
+                {"agent": "w2", "board": "ui", "until": "any_ready", "timeout_s": 0.1},
+            )
+        ).structured_content
+        assert empty["satisfied"] is False
+        assert empty["task"] is None
+        assert "inbox" in empty
+
+        await client.call_tool(
+            "post_task", {"agent": "lead", "title": "button", "board": "ui"}
+        )
+        ready = (
+            await client.call_tool(
+                "wait_for",
+                {"agent": "w2", "board": "ui", "until": "any_ready", "timeout_s": 5},
+            )
+        ).structured_content
+        assert ready["satisfied"] is True
+        assert ready["task"]["title"] == "button"
+        assert [p["board"] for p in ready["inbox"]] == ["ui"]
+
+        bad = (
+            await client.call_tool(
+                "wait_for", {"agent": "w2", "board": "ui", "until": "done"}
+            )
+        ).structured_content
+        assert "board wait" in bad["error"]
+
+
+def test_instructions_tell_agents_to_wait_instead_of_polling() -> None:
+    text = server.INSTRUCTIONS
+    assert "wait_for" in text
+    assert "instead of" in text
+
+
+@pytest.mark.anyio
+async def test_review_flow_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert {"approve_task", "request_changes"} <= names
+
+        core = (
+            await client.call_tool(
+                "post_task",
+                {"agent": "lead", "title": "core", "key": "core", "needs_review": True},
+            )
+        ).structured_content["task"]
+        assert core["needs_review"] is True
+        dep = (
+            await client.call_tool(
+                "post_plan",
+                {
+                    "agent": "lead",
+                    "tasks": [
+                        {
+                            "title": "server",
+                            "depends_on": ["core"],
+                            "needs_review": True,
+                        }
+                    ],
+                },
+            )
+        ).structured_content["tasks"][0]
+        assert dep["needs_review"] is True
+
+        await client.call_tool("claim_task", {"agent": "author", "task_id": core["id"]})
+        in_review = (
+            await client.call_tool(
+                "complete_task",
+                {"agent": "author", "task_id": core["id"], "result": "v1"},
+            )
+        ).structured_content["task"]
+        assert in_review["status"] == "review"
+
+        own = (
+            await client.call_tool(
+                "claim_next_task", {"agent": "author", "role": "review"}
+            )
+        ).structured_content
+        assert own["task"] is None
+        assert "review" in own["note"]
+
+        got = (
+            await client.call_tool(
+                "claim_next_task", {"agent": "rev", "role": "review"}
+            )
+        ).structured_content
+        assert got["task"]["id"] == core["id"]
+        assert got["role"] == "review"
+
+        back = (
+            await client.call_tool(
+                "request_changes",
+                {"agent": "rev", "task_id": core["id"], "notes": "add tests"},
+            )
+        ).structured_content["task"]
+        assert back["status"] == "open"
+        author_inbox = (
+            await client.call_tool("read_inbox", {"agent": "author"})
+        ).structured_content["inbox"]
+        assert any(
+            p["kind"] == "changes_requested" and "add tests" in p["body"]
+            for p in author_inbox
+        )
+
+        await client.call_tool("claim_task", {"agent": "author", "task_id": core["id"]})
+        await client.call_tool(
+            "complete_task", {"agent": "author", "task_id": core["id"], "result": "v2"}
+        )
+        await client.call_tool("claim_next_task", {"agent": "rev", "role": "review"})
+        wrong = (
+            await client.call_tool(
+                "approve_task", {"agent": "author", "task_id": core["id"]}
+            )
+        ).structured_content
+        assert "being reviewed by rev" in wrong["error"]
+        done = (
+            await client.call_tool(
+                "approve_task", {"agent": "rev", "task_id": core["id"], "notes": "ok"}
+            )
+        ).structured_content["task"]
+        assert done["status"] == "done"
+        assert done["reviewed_by"] == "rev"
+
+        nxt = (
+            await client.call_tool("claim_next_task", {"agent": "w"})
+        ).structured_content
+        assert nxt["task"]["id"] == dep["id"]
+        bad = (
+            await client.call_tool("claim_next_task", {"agent": "w", "role": "boss"})
+        ).structured_content
+        assert "invalid role" in bad["error"]
+
+
+def test_instructions_describe_review() -> None:
+    text = server.INSTRUCTIONS
+    for word in ("needs_review", 'role="review"', "approve_task", "request_changes"):
         assert word in text

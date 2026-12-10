@@ -8,8 +8,6 @@ import json
 import os
 from typing import Any
 
-import anyio
-
 from msgboard.board import Board
 
 
@@ -115,9 +113,27 @@ def main() -> None:
         "--url",
         default=os.environ.get("MSGBOARD_URL", "http://127.0.0.1:8765/mcp"),
     )
+    hook = sub.add_parser(
+        "hook", help="Claude Code PostToolUse hook: push unread posts to agents"
+    )
+    hook.add_argument(
+        "--print-config",
+        action="store_true",
+        help="print the settings.json snippet that installs the hook",
+    )
     args = parser.parse_args()
 
+    if args.cmd == "hook":
+        from msgboard import hook as hook_mod
+
+        if args.print_config:
+            print(json.dumps(hook_mod.config(args.db), indent=2))
+            return
+        raise SystemExit(hook_mod.run(args.db))
+
     if args.cmd == "call":
+        import anyio
+
         out = anyio.run(_call, args.url, args.tool, json.loads(args.arguments))
         print(json.dumps(out, indent=2))
         return

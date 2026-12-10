@@ -3,7 +3,7 @@
 Opens the database read-only and reads it with plain SQL rather than the
 Board class, so watching a live board can never migrate its schema under a
 running server. Columns and tables added by newer versions (boards, keys,
-dependencies) are used when present and skipped when not.
+dependencies, review) are used when present and skipped when not.
 """
 
 from __future__ import annotations
@@ -26,7 +26,13 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-STATUS_ORDER: dict[str, int] = {"claimed": 0, "open": 1, "done": 2, "abandoned": 3}
+STATUS_ORDER: dict[str, int] = {
+    "claimed": 0,
+    "review": 1,
+    "open": 2,
+    "done": 3,
+    "abandoned": 4,
+}
 AUTHOR_COLORS: list[str] = [
     "cyan",
     "magenta",
@@ -50,6 +56,7 @@ class TaskView:
     lease_remaining_s: int | None
     blocked_by: list[int] = field(default_factory=list)
     paths: list[str] = field(default_factory=list)
+    reviewer: str | None = None
 
     @property
     def ready(self) -> bool:
@@ -126,7 +133,7 @@ def snapshot(
         lease = r["lease_expires"]
         remaining = (
             max(0, int(lease - now))
-            if lease is not None and r["status"] == "claimed"
+            if lease is not None and r["status"] in ("claimed", "review")
             else None
         )
         tasks.append(
@@ -140,6 +147,7 @@ def snapshot(
                 lease_remaining_s=remaining,
                 blocked_by=blocked.get(r["id"], []),
                 paths=_json_list(r["paths"]),
+                reviewer=r["reviewer"] if "reviewer" in task_cols else None,
             )
         )
 
@@ -178,14 +186,18 @@ def snapshot(
     ]
 
     holding: dict[str, list[int]] = {}
+    reviewing: dict[str, list[int]] = {}
     for t in tasks:
         if t.status == "claimed" and t.claimed_by:
             holding.setdefault(t.claimed_by, []).append(t.id)
+        if t.status == "review" and t.reviewer:
+            reviewing.setdefault(t.reviewer, []).append(t.id)
     agents = [
         {
             "name": r["name"],
             "last_seen_s_ago": max(0, int(now - r["last_seen_at"])),
             "holding": holding.get(r["name"], []),
+            "reviewing": reviewing.get(r["name"], []),
         }
         for r in conn.execute("SELECT * FROM agents ORDER BY last_seen_at DESC")
     ]
@@ -209,6 +221,8 @@ def author_style(name: str) -> str:
 def _status_cell(t: TaskView) -> Text:
     if t.status == "claimed":
         return Text("● claimed", style="bold yellow")
+    if t.status == "review":
+        return Text("◎ review", style="bold magenta")
     if t.status == "open" and t.blocked_by:
         return Text("◌ blocked", style="red")
     if t.status == "open":
@@ -229,6 +243,12 @@ def _lease_cell(t: TaskView) -> Text:
 def _who_cell(t: TaskView) -> Text:
     if t.status == "open" and t.blocked_by:
         return Text("waits on " + ", ".join(f"#{i}" for i in t.blocked_by), "red")
+    if t.status == "review":
+        if t.reviewer:
+            return Text.assemble(
+                (t.reviewer, author_style(t.reviewer)), (" reviewing", "magenta")
+            )
+        return Text("needs a reviewer", style="magenta")
     if t.claimed_by:
         return Text(t.claimed_by, style=author_style(t.claimed_by))
     return Text("")
@@ -288,7 +308,9 @@ def render_agents(agents: list[dict[str, Any]]) -> Panel:
     table.add_column(no_wrap=True)
     table.add_column(no_wrap=True, style="dim")
     for a in agents:
-        holding = ", ".join(f"#{i}" for i in a["holding"]) or "-"
+        held = [f"#{i}" for i in a["holding"]]
+        held += [f"review #{i}" for i in a.get("reviewing", [])]
+        holding = ", ".join(held) or "-"
         seen = a["last_seen_s_ago"]
         name_style = author_style(a["name"]) if seen < 300 else "dim"
         table.add_row(Text(a["name"], name_style), holding, f"{seen}s ago")

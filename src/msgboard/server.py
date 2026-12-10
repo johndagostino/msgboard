@@ -8,8 +8,11 @@ without it having to remember to poll.
 from __future__ import annotations
 
 import os
+from collections.abc import Generator
 from typing import Any
 
+import anyio
+import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
 
 from msgboard.board import DEFAULT_LEASE_SECONDS, Board, BoardError
@@ -51,10 +54,30 @@ Dependencies:
   with each upstream task's status and result (handoff notes).
 - Completing a task posts an 'unblocked' note on its dependents; abandoning
   one posts a 'blocked' note.
+
+Waiting:
+- When you are blocked (waiting on a dependency, a review, or for any task to
+  become ready), call wait_for instead of looping on get_task, list_tasks or
+  claim_next_task. It returns as soon as the state is reached, or after
+  timeout_s (max 600) with satisfied=false; call it again to keep waiting.
+- wait_for(task_id=N, until="done" | "ready" | "claimable" | "changed"), or
+  wait_for(board=B, until="any_ready" | "changed") with no task_id.
+- While you wait, the leases on every task you hold are renewed for you.
+
+Review:
+- A task posted with needs_review=true goes to status 'review' when its
+  author calls complete_task: the result is stored, but dependents stay
+  blocked until a reviewer approves.
+- Reviewers take work with claim_next_task(role="review"): the oldest task
+  awaiting review that they did not write, under a review lease (keep it alive
+  with post/heartbeat like any claim; a lapsed one returns to the queue).
+- The reviewer then calls approve_task (task done, dependents unblocked) or
+  request_changes with notes (task reopens for work; read the notes first).
 """
 
 ALL_BOARDS: str = "*"
 DEFAULT_BOARD: str = "main"
+WAIT_POLL_S: float = 0.5
 
 _board: Board | None = None
 
@@ -132,6 +155,7 @@ def post_task(
     board: str = DEFAULT_BOARD,
     key: str | None = None,
     depends_on: list[int | str] | None = None,
+    needs_review: bool = False,
 ) -> dict[str, Any]:
     """Post a new task to a board (default "main"; it must already exist).
 
@@ -139,6 +163,8 @@ def post_task(
     specs: the specs/tests this task should make pass.
     key: optional slug, unique on the board, usable as a dependency reference.
     depends_on: ids or keys of tasks on the same board that must be done first.
+    needs_review: completing the task sends it to review; it is done only when
+    another agent approves it.
     Returns the task plus any live tasks on the same board whose paths overlap.
     """
     try:
@@ -152,6 +178,7 @@ def post_task(
             board=board,
             key=key,
             depends_on=depends_on,
+            needs_review=needs_review,
         )
     except BoardError as exc:
         return _error(agent, exc, board)
@@ -163,9 +190,10 @@ def post_plan(
     agent: str, tasks: list[dict[str, Any]], board: str = DEFAULT_BOARD
 ) -> dict[str, Any]:
     """Post several tasks at once, all or nothing. Each task: title (required),
-    body, paths, specs, priority, key, depends_on. depends_on may name keys of
-    other tasks in this plan (forward refs allowed) or tasks already on the
-    board. A bad ref, duplicate key or cycle rejects the whole plan."""
+    body, paths, specs, priority, key, depends_on, needs_review. depends_on
+    may name keys of other tasks in this plan (forward refs allowed) or tasks
+    already on the board. A bad ref, duplicate key or cycle rejects the whole
+    plan."""
     try:
         planned = _store().post_plan(agent, tasks, board=board)
     except BoardError as exc:
@@ -226,19 +254,28 @@ def claim_task(agent: str, task_id: int, force: bool = False) -> dict[str, Any]:
 
 @mcp.tool()
 def claim_next_task(
-    agent: str, avoid_overlaps: bool = True, board: str = DEFAULT_BOARD
+    agent: str,
+    avoid_overlaps: bool = True,
+    board: str = DEFAULT_BOARD,
+    role: str = "work",
 ) -> dict[str, Any]:
     """Claim the highest-priority ready task on a board (open and not blocked
     by unfinished dependencies), skipping ones whose paths overlap a task
-    another agent holds (unless avoid_overlaps is false)."""
+    another agent holds (unless avoid_overlaps is false).
+
+    role="review": instead take the oldest task awaiting review that you did
+    not write; finish it with approve_task or request_changes."""
     try:
-        claimed = _store().claim_next(agent, avoid_overlaps, board=board)
+        claimed = _store().claim_next(agent, avoid_overlaps, board=board, role=role)
     except BoardError as exc:
         return _error(agent, exc, board)
     if claimed is None:
-        return _with_inbox(
-            agent, {"task": None, "note": "no claimable ready tasks"}, board
+        note = (
+            "no tasks awaiting review"
+            if role == "review"
+            else "no claimable ready tasks"
         )
+        return _with_inbox(agent, {"task": None, "note": note}, board)
     return _with_inbox(agent, claimed, board)
 
 
@@ -269,13 +306,38 @@ def heartbeat(agent: str, task_id: int) -> dict[str, Any]:
 
 @mcp.tool()
 def complete_task(agent: str, task_id: int, result: str) -> dict[str, Any]:
-    """Mark a task done. result: what changed, PR link, specs now passing."""
+    """Mark a task done. result: what changed, PR link, specs now passing.
+    A needs_review task goes to 'review' instead, until a reviewer approves."""
     scope: str = _task_board(task_id)
     try:
         done = _store().complete(agent, task_id, result)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, {"task": done}, scope)
+
+
+@mcp.tool()
+def approve_task(agent: str, task_id: int, notes: str = "") -> dict[str, Any]:
+    """Approve a task you are reviewing: it becomes done and its dependents
+    are unblocked."""
+    scope: str = _task_board(task_id)
+    try:
+        approved = _store().approve(agent, task_id, notes)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": approved}, scope)
+
+
+@mcp.tool()
+def request_changes(agent: str, task_id: int, notes: str) -> dict[str, Any]:
+    """Send a task you are reviewing back for more work: it reopens, and
+    notes (what to change) are posted on it for its author."""
+    scope: str = _task_board(task_id)
+    try:
+        reopened = _store().request_changes(agent, task_id, notes)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": reopened}, scope)
 
 
 @mcp.tool()
@@ -298,6 +360,61 @@ def abandon_task(agent: str, task_id: int, reason: str) -> dict[str, Any]:
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, {"task": abandoned}, scope)
+
+
+def _advance(
+    steps: Generator[float, None, dict[str, Any]],
+) -> tuple[float, dict[str, Any] | None]:
+    """One poll of a wait: (delay before the next poll, result when done)."""
+    try:
+        return next(steps), None
+    except StopIteration as stop:
+        return 0.0, stop.value
+
+
+@mcp.tool()
+async def wait_for(
+    agent: str,
+    task_id: int | None = None,
+    board: str = DEFAULT_BOARD,
+    until: str = "done",
+    timeout_s: float = 120,
+) -> dict[str, Any]:
+    """Block until a task or board reaches a state, instead of polling.
+
+    With task_id, until: done | ready (open and unblocked) | claimable (ready,
+    or its lease lapsed) | changed (updated or posted on). Without task_id,
+    on `board`, until: any_ready (claim_next_task would give you a task) |
+    changed (any new post). timeout_s is capped at 600. Returns satisfied,
+    waited_s and the task. Leases you hold are renewed while you wait.
+    """
+    # One server process serves every agent of a session: each DB poll runs
+    # in a worker thread and the wait sleeps on the event loop, so other tool
+    # calls keep being served while this one waits.
+    scope: str = (
+        board
+        if task_id is None
+        else await anyio.to_thread.run_sync(_task_board, task_id)
+    )
+    try:
+        steps = await anyio.to_thread.run_sync(
+            lambda: _store().wait_steps(
+                agent,
+                task_id=task_id,
+                board=board,
+                until=until,
+                timeout_s=timeout_s,
+                poll_s=WAIT_POLL_S,
+            )
+        )
+        while True:
+            delay, result = await anyio.to_thread.run_sync(_advance, steps)
+            if result is not None:
+                break
+            await anyio.sleep(delay)
+    except BoardError as exc:
+        return await anyio.to_thread.run_sync(_error, agent, exc, scope)
+    return await anyio.to_thread.run_sync(_with_inbox, agent, result, scope)
 
 
 @mcp.tool()

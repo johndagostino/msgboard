@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -622,4 +624,601 @@ def test_opening_pre_deps_db_migrates(tmp_path: Path, clock: Clock) -> None:
 
     again = Board(db, clock=clock)
     assert again.get_task(new["id"])["task"]["depends_on"] == [1]
+    again.close()
+
+
+# ---- wait_for ---------------------------------------------------------------
+
+
+class FakeSleep:
+    """Advances the fake clock instead of sleeping; runs ``on_sleep`` hooks
+    (keyed by call number) to simulate other agents acting mid-wait."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock = clock
+        self.calls: int = 0
+        self.slept: float = 0.0
+        self.on_sleep: dict[int, Callable[[], object]] = {}
+
+    def __call__(self, seconds: float) -> None:
+        self.calls += 1
+        self.slept += seconds
+        self.clock.now += seconds
+        hook = self.on_sleep.get(self.calls)
+        if hook is not None:
+            hook()
+
+
+@pytest.fixture
+def fake_sleep(clock: Clock) -> FakeSleep:
+    return FakeSleep(clock)
+
+
+@pytest.fixture
+def other(tmp_path: Path, clock: Clock, board: Board) -> Board:
+    """A second connection to the same DB file, standing in for another
+    agent's server process."""
+    return Board(tmp_path / "b.db", lease_seconds=60, clock=clock)
+
+
+def test_wait_for_returns_immediately_when_already_satisfied(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w1", t["id"])
+    board.complete("w1", t["id"], "ok")
+    ready = board.post_task("lead", "y")["task"]
+
+    done = board.wait_for("w2", task_id=t["id"], until="done", sleep=fake_sleep)
+    assert done["satisfied"] is True
+    assert done["task"]["status"] == "done"
+    for until in ("ready", "claimable"):
+        res = board.wait_for("w2", task_id=ready["id"], until=until, sleep=fake_sleep)
+        assert res["satisfied"] is True
+    any_ready = board.wait_for("w2", until="any_ready", sleep=fake_sleep)
+    assert any_ready["satisfied"] is True
+    assert any_ready["task"]["id"] == ready["id"]
+    assert fake_sleep.calls == 0
+
+
+def test_wait_for_done_returns_when_another_connection_completes(
+    board: Board, other: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    other.claim("w1", t["id"])
+    fake_sleep.on_sleep[3] = lambda: other.complete("w1", t["id"], "landed")
+
+    res = board.wait_for(
+        "w2", task_id=t["id"], until="done", poll_s=1, sleep=fake_sleep
+    )
+
+    assert res["satisfied"] is True
+    assert res["task"]["result"] == "landed"
+    assert fake_sleep.calls == 3
+    assert res["waited_s"] == 3
+
+
+def test_wait_for_ready_when_dependency_lands(
+    board: Board, other: Board, fake_sleep: FakeSleep
+) -> None:
+    core = board.post_task("lead", "core", key="core")["task"]
+    dep = board.post_task("lead", "server", depends_on=["core"])["task"]
+    other.claim("w1", core["id"])
+    fake_sleep.on_sleep[2] = lambda: other.complete("w1", core["id"], "ok")
+
+    res = board.wait_for("w2", task_id=dep["id"], until="ready", sleep=fake_sleep)
+
+    assert res["satisfied"] is True
+    assert res["task"]["ready"] is True
+    assert fake_sleep.calls == 2
+
+
+def test_wait_for_claimable_when_lease_lapses(
+    board: Board, clock: Clock, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w1", t["id"])
+
+    res = board.wait_for(
+        "w2", task_id=t["id"], until="claimable", poll_s=10, sleep=fake_sleep
+    )
+
+    assert res["satisfied"] is True
+    assert res["task"]["status"] == "open"
+    assert 60 <= res["waited_s"] <= 70
+
+
+def test_wait_for_any_ready_when_board_gets_a_ready_task(
+    board: Board, other: Board, fake_sleep: FakeSleep
+) -> None:
+    board.create_board("ui", "lead")
+    fake_sleep.on_sleep[2] = lambda: other.post_task("lead", "button", board="ui")
+
+    res = board.wait_for("w2", board="ui", until="any_ready", sleep=fake_sleep)
+
+    assert res["satisfied"] is True
+    assert res["task"]["title"] == "button"
+
+
+def test_wait_for_any_ready_ignores_tasks_overlapping_others_claims(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    held = board.post_task("lead", "a", paths=["src/a"])["task"]
+    board.post_task("lead", "b", paths=["src/a/x.py"])
+    board.claim("w1", held["id"])
+
+    res = board.wait_for("w2", until="any_ready", timeout_s=2, sleep=fake_sleep)
+
+    assert res["satisfied"] is False
+
+
+def test_wait_for_changed_on_task_and_board(
+    board: Board, other: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    fake_sleep.on_sleep[2] = lambda: other.post("lead", "news", task_id=t["id"])
+
+    res = board.wait_for("w2", task_id=t["id"], until="changed", sleep=fake_sleep)
+    assert res["satisfied"] is True
+    assert fake_sleep.calls == 2
+
+    fake_sleep.on_sleep[4] = lambda: other.post("lead", "board news")
+    res = board.wait_for("w2", until="changed", sleep=fake_sleep)
+    assert res["satisfied"] is True
+    assert res["task"] is None
+    assert fake_sleep.calls == 4
+
+
+def test_wait_for_times_out_cleanly(board: Board, fake_sleep: FakeSleep) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w1", t["id"])
+    board.post("w1", "still going", task_id=t["id"])
+
+    res = board.wait_for(
+        "w2", task_id=t["id"], until="done", timeout_s=5, poll_s=2, sleep=fake_sleep
+    )
+
+    assert res["satisfied"] is False
+    assert res["waited_s"] == 5
+    assert res["task"]["status"] == "claimed"
+    assert "timed out" in res["note"]
+    # Never sleeps past the deadline: 2 + 2 + 1.
+    assert fake_sleep.slept == 5
+
+
+def test_wait_for_timeout_is_capped(board: Board, fake_sleep: FakeSleep) -> None:
+    # The waiter holds the task: its own renewals keep the lease alive, and a
+    # poll_s longer than the lease does not let it lapse.
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w2", t["id"])
+    res = board.wait_for(
+        "w2",
+        task_id=t["id"],
+        until="changed",
+        timeout_s=10_000,
+        poll_s=100,
+        sleep=fake_sleep,
+    )
+    assert res["satisfied"] is False
+    assert res["waited_s"] == 600
+    assert res["task"]["claimed_by"] == "w2"
+
+
+def test_wait_for_stops_early_when_state_is_unreachable(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.abandon("lead", t["id"], "obsolete")
+
+    res = board.wait_for("w2", task_id=t["id"], until="done", sleep=fake_sleep)
+
+    assert res["satisfied"] is False
+    assert "abandoned" in res["note"]
+    assert fake_sleep.calls == 0
+
+
+def test_wait_for_renews_the_waiters_leases(
+    board: Board, other: Board, clock: Clock, fake_sleep: FakeSleep
+) -> None:
+    # The waiter holds one task on each board and waits ~2.5 leases long.
+    board.create_board("ui", "lead")
+    mine = board.post_task("lead", "mine")["task"]
+    mine_ui = board.post_task("lead", "mine ui", board="ui")["task"]
+    upstream = board.post_task("lead", "upstream")["task"]
+    board.claim("w2", mine["id"])
+    board.claim("w2", mine_ui["id"])
+    other.claim("w1", upstream["id"])
+    finish_at = 15  # sleeps of 10s each: 150s in all, leases are 60s
+    for n in range(1, finish_at):
+        fake_sleep.on_sleep[n] = lambda: other.heartbeat("w1", upstream["id"])
+    fake_sleep.on_sleep[finish_at] = lambda: other.complete("w1", upstream["id"], "ok")
+    before = board.get_task(mine["id"])["task"]["updated_at"]
+
+    res = board.wait_for(
+        "w2",
+        task_id=upstream["id"],
+        until="done",
+        timeout_s=300,
+        poll_s=10,
+        sleep=fake_sleep,
+    )
+
+    assert res["satisfied"] is True
+    assert res["waited_s"] == 150
+    for task_id in (mine["id"], mine_ui["id"]):
+        task = board.get_task(task_id)["task"]
+        assert task["status"] == "claimed"
+        assert task["claimed_by"] == "w2"
+        # Renewed on return, so a full lease is left.
+        assert task["lease_remaining_s"] == 60
+    # Renewal moves the lease, not updated_at.
+    assert board.get_task(mine["id"])["task"]["updated_at"] == before
+
+
+def test_wait_for_changed_ignores_the_waiters_own_renewals(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w2", t["id"])
+
+    res = board.wait_for(
+        "w2",
+        task_id=t["id"],
+        until="changed",
+        timeout_s=100,
+        poll_s=10,
+        sleep=fake_sleep,
+    )
+
+    assert res["satisfied"] is False
+    assert res["task"]["claimed_by"] == "w2"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"task_id": 1, "until": "any_ready"}, "task wait"),
+        ({"until": "done"}, "board wait"),
+        ({"task_id": 1, "until": "soon"}, "invalid until"),
+        ({"task_id": 999}, "does not exist"),
+        ({"board": "nope", "until": "changed"}, "no board"),
+    ],
+)
+def test_wait_for_rejects_bad_arguments(
+    board: Board, fake_sleep: FakeSleep, kwargs: dict[str, object], match: str
+) -> None:
+    board.post_task("lead", "x")
+    with pytest.raises(BoardError, match=match):
+        board.wait_for("w2", sleep=fake_sleep, **kwargs)  # type: ignore[arg-type]
+
+
+# ---- review stage -----------------------------------------------------------
+
+
+def _reviewed_pair(board: Board) -> tuple[dict[str, Any], dict[str, Any]]:
+    """A needs_review task "core" (claimed by author) and a dependent."""
+    core = board.post_task("lead", "core", key="core", needs_review=True)["task"]
+    dep = board.post_task("lead", "server", depends_on=["core"])["task"]
+    board.claim("author", core["id"])
+    return core, dep
+
+
+def test_needs_review_task_goes_to_review_on_complete(board: Board) -> None:
+    core, dep = _reviewed_pair(board)
+    assert core["needs_review"] is True
+    assert dep["needs_review"] is False
+
+    res = board.complete("author", core["id"], "API in place")
+
+    assert res["status"] == "review"
+    assert res["result"] == "API in place"
+    assert res["claimed_by"] == "author"
+    assert res["lease_expires"] is None
+    assert res["reviewer"] is None
+    posts = board.get_task(core["id"])["posts"]
+    assert posts[-1]["kind"] == "review_requested"
+    assert posts[-1]["body"] == "API in place"
+    # Dependents stay blocked and hear nothing yet.
+    after = board.get_task(dep["id"])
+    assert after["task"]["ready"] is False
+    assert after["task"]["blocked_by"][0]["status"] == "review"
+    assert not [p for p in after["posts"] if p["kind"] == "unblocked"]
+    assert board.claim_next("worker") is None
+    assert board.list_boards()[0]["review"] == 1
+    with pytest.raises(BoardError, match="awaiting review"):
+        board.complete("author", core["id"], "again")
+    with pytest.raises(BoardError, match="awaiting review"):
+        board.claim("worker", core["id"])
+
+
+def test_claim_next_review_never_hands_out_own_work(board: Board, clock: Clock) -> None:
+    core, _ = _reviewed_pair(board)
+    board.complete("author", core["id"], "ok")
+    clock.now += 5
+    other = board.post_task("lead", "other", needs_review=True)["task"]
+    board.claim("w2", other["id"])
+    board.complete("w2", other["id"], "ok")
+
+    assert board.claim_next("author", role="review")["task"]["id"] == other["id"]
+    # The only task left in the queue is author's own.
+    assert board.claim_next("author", role="review") is None
+
+    got = board.claim_next("rev", role="review")
+    assert got is not None
+    assert got["role"] == "review"
+    assert got["task"]["id"] == core["id"]
+    assert got["task"]["reviewer"] == "rev"
+    assert got["task"]["claimed_by"] == "author"
+    assert got["task"]["lease_remaining_s"] == 60
+    assert board.claim_next("rev2", role="review") is None
+    assert {a["name"]: a["reviewing"] for a in board.agents()}["rev"] == [core["id"]]
+
+
+def test_review_queue_is_oldest_first(board: Board, clock: Clock) -> None:
+    ids: list[int] = []
+    for title in ("first", "second"):
+        t = board.post_task("lead", title, needs_review=True)["task"]
+        ids.append(t["id"])
+    board.claim("a", ids[1])
+    board.complete("a", ids[1], "ok")
+    clock.now += 1
+    board.claim("a", ids[0])
+    board.complete("a", ids[0], "ok")
+
+    assert board.claim_next("rev", role="review")["task"]["id"] == ids[1]
+
+
+def test_review_lease_lapses_back_to_queue_and_renews(
+    board: Board, clock: Clock
+) -> None:
+    core, _ = _reviewed_pair(board)
+    board.complete("author", core["id"], "ok")
+    board.claim_next("rev", role="review")
+    clock.now += 50
+    board.post("rev", "reading", task_id=core["id"])
+    clock.now += 50
+    board.heartbeat("rev", core["id"])
+    clock.now += 50
+    assert board.get_task(core["id"])["task"]["reviewer"] == "rev"
+
+    clock.now += 61
+    task = board.get_task(core["id"])
+    assert task["task"]["status"] == "review"
+    assert task["task"]["reviewer"] is None
+    assert task["posts"][-1]["kind"] == "lapsed"
+    with pytest.raises(BoardError, match="reviewed by nobody"):
+        board.approve("rev", core["id"])
+    assert board.claim_next("rev2", role="review")["task"]["id"] == core["id"]
+
+
+def test_reviewer_can_release_a_review(board: Board) -> None:
+    core, _ = _reviewed_pair(board)
+    board.complete("author", core["id"], "ok")
+    board.claim_next("rev", role="review")
+
+    released = board.release("rev", core["id"], "out of my depth")
+
+    assert released["status"] == "review"
+    assert released["reviewer"] is None
+    assert released["claimed_by"] == "author"
+    assert board.claim_next("rev2", role="review")["task"]["id"] == core["id"]
+
+
+def test_approve_marks_done_and_unblocks_dependents(board: Board) -> None:
+    core, dep = _reviewed_pair(board)
+    board.complete("author", core["id"], "API in place")
+    with pytest.raises(BoardError, match="reviewed by nobody"):
+        board.approve("rev", core["id"])
+    board.claim_next("rev", role="review")
+    for wrong in ("author", "someone"):
+        with pytest.raises(BoardError, match="being reviewed by rev"):
+            board.approve(wrong, core["id"])
+
+    done = board.approve("rev", core["id"], "looks good")
+
+    assert done["status"] == "done"
+    assert done["reviewed_by"] == "rev"
+    assert done["reviewer"] is None
+    assert done["claimed_by"] == "author"
+    assert done["result"] == "API in place"
+    assert board.get_task(core["id"])["posts"][-1]["kind"] == "approved"
+    unblocked = [
+        p for p in board.get_task(dep["id"])["posts"] if p["kind"] == "unblocked"
+    ]
+    assert len(unblocked) == 1
+    assert "API in place" in unblocked[0]["body"]
+    assert "approved by rev" in unblocked[0]["body"]
+    assert "now ready" in unblocked[0]["body"]
+    assert board.get_task(dep["id"])["task"]["ready"] is True
+    with pytest.raises(BoardError, match="not in review"):
+        board.approve("rev", core["id"])
+
+
+def test_request_changes_reopens_with_notes_for_author(board: Board) -> None:
+    core, dep = _reviewed_pair(board)
+    board.complete("author", core["id"], "first try")
+    board.claim_next("rev", role="review")
+    board.unread("author")
+    with pytest.raises(BoardError, match="notes"):
+        board.request_changes("rev", core["id"], "  ")
+    with pytest.raises(BoardError, match="being reviewed by rev"):
+        board.request_changes("author", core["id"], "lgtm")
+
+    reopened = board.request_changes("rev", core["id"], "missing tests")
+
+    assert reopened["status"] == "open"
+    assert reopened["claimed_by"] is None
+    assert reopened["reviewer"] is None
+    assert reopened["ready"] is True
+    inbox = board.unread("author")
+    assert inbox[-1]["kind"] == "changes_requested"
+    assert "missing tests" in inbox[-1]["body"]
+    assert "author" in inbox[-1]["body"]
+    assert board.get_task(dep["id"])["task"]["ready"] is False
+
+    # Back through the loop: rework goes to review again, not straight to done.
+    assert board.claim_next("author")["task"]["id"] == core["id"]
+    again = board.complete("author", core["id"], "with tests")
+    assert again["status"] == "review"
+
+
+def test_tasks_without_needs_review_complete_straight_to_done(board: Board) -> None:
+    t = board.post_task("lead", "plain", key="plain")["task"]
+    dep = board.post_task("lead", "next", depends_on=["plain"])["task"]
+    board.claim("w", t["id"])
+
+    done = board.complete("w", t["id"], "ok")
+
+    assert done["status"] == "done"
+    assert done["needs_review"] is False
+    assert done["reviewed_by"] is None
+    assert board.get_task(dep["id"])["task"]["ready"] is True
+    assert board.claim_next("rev", role="review") is None
+
+
+def test_post_plan_accepts_needs_review(board: Board) -> None:
+    planned = board.post_plan(
+        "lead",
+        [{"title": "a", "needs_review": True}, {"title": "b"}],
+    )["tasks"]
+    assert [t["needs_review"] for t in planned] == [True, False]
+
+
+def test_invalid_claim_role_is_rejected(board: Board) -> None:
+    with pytest.raises(BoardError, match="invalid role"):
+        board.claim_next("w", role="boss")
+
+
+def test_wait_for_done_waits_through_review(
+    board: Board, other: Board, fake_sleep: FakeSleep
+) -> None:
+    core, _ = _reviewed_pair(board)
+    board.complete("author", core["id"], "ok")
+    other.claim_next("rev", role="review")
+    fake_sleep.on_sleep[2] = lambda: other.approve("rev", core["id"])
+
+    res = board.wait_for("w", task_id=core["id"], until="done", sleep=fake_sleep)
+
+    assert res["satisfied"] is True
+    assert res["task"]["reviewed_by"] == "rev"
+
+
+def test_waiting_reviewer_keeps_its_review_lease(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    core, _ = _reviewed_pair(board)
+    board.complete("author", core["id"], "ok")
+    board.claim_next("rev", role="review")
+    other = board.post_task("lead", "other")["task"]
+
+    board.wait_for(
+        "rev",
+        task_id=other["id"],
+        until="done",
+        timeout_s=200,
+        poll_s=10,
+        sleep=fake_sleep,
+    )
+
+    assert board.get_task(core["id"])["task"]["reviewer"] == "rev"
+
+
+PRE_REVIEW_SCHEMA: str = """
+CREATE TABLE tasks (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    title         TEXT NOT NULL,
+    body          TEXT NOT NULL DEFAULT '',
+    specs         TEXT NOT NULL DEFAULT '[]',
+    paths         TEXT NOT NULL DEFAULT '[]',
+    status        TEXT NOT NULL DEFAULT 'open'
+                  CHECK (status IN ('open', 'claimed', 'done', 'abandoned')),
+    priority      INTEGER NOT NULL DEFAULT 0,
+    board         TEXT NOT NULL DEFAULT 'main',
+    key           TEXT,
+    created_by    TEXT NOT NULL,
+    claimed_by    TEXT,
+    lease_expires REAL,
+    result        TEXT,
+    created_at    REAL NOT NULL,
+    updated_at    REAL NOT NULL
+);
+CREATE INDEX tasks_status ON tasks (status);
+CREATE TABLE posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER REFERENCES tasks (id),
+    author TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'note', body TEXT NOT NULL,
+    board TEXT NOT NULL DEFAULT 'main', created_at REAL NOT NULL
+);
+CREATE TABLE agents (
+    name TEXT PRIMARY KEY, last_read_id INTEGER NOT NULL DEFAULT 0,
+    last_seen_at REAL NOT NULL
+);
+CREATE TABLE boards (
+    name TEXT PRIMARY KEY, description TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL, created_at REAL NOT NULL
+);
+CREATE TABLE cursors (
+    agent TEXT NOT NULL, board TEXT NOT NULL,
+    last_read_id INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (agent, board)
+);
+CREATE TABLE task_deps (
+    task_id INTEGER NOT NULL REFERENCES tasks (id),
+    depends_on_id INTEGER NOT NULL REFERENCES tasks (id),
+    PRIMARY KEY (task_id, depends_on_id)
+);
+CREATE INDEX tasks_board_status ON tasks (board, status);
+CREATE UNIQUE INDEX tasks_board_key ON tasks (board, key) WHERE key IS NOT NULL;
+INSERT INTO boards VALUES ('main', '', 'board', 1), ('ui', 'front', 'lead', 1);
+INSERT INTO tasks (id, title, paths, status, board, key, created_by, claimed_by,
+                   lease_expires, result, created_at, updated_at) VALUES
+    (3, 'core', '["src/core"]', 'done', 'main', 'core', 'lead', 'w1', NULL,
+     'landed', 1, 2),
+    (7, 'server', '["src/server"]', 'claimed', 'main', NULL, 'lead', 'w2',
+     9999999999, NULL, 1, 2),
+    (9, 'button', '[]', 'open', 'ui', 'button', 'lead', NULL, NULL, NULL, 1, 1);
+INSERT INTO task_deps VALUES (7, 3);
+INSERT INTO posts (task_id, author, kind, body, board, created_at) VALUES
+    (3, 'lead', 'task', 'posted task: core', 'main', 1),
+    (7, 'w2', 'claim', 'w2 claimed task', 'main', 2);
+"""
+
+
+def test_opening_pre_review_db_rebuilds_tasks_table(
+    tmp_path: Path, clock: Clock
+) -> None:
+    db = tmp_path / "pre_review.db"
+    raw = sqlite3.connect(db)
+    raw.executescript(PRE_REVIEW_SCHEMA)
+    raw.close()
+
+    b = Board(db, clock=clock)
+
+    tasks = {t["id"]: t for t in b.list_tasks(board="*")}
+    assert set(tasks) == {3, 7, 9}
+    assert tasks[3]["result"] == "landed" and tasks[3]["key"] == "core"
+    assert tasks[7]["claimed_by"] == "w2" and tasks[7]["depends_on"] == [3]
+    assert tasks[9]["board"] == "ui"
+    assert all(t["needs_review"] is False for t in tasks.values())
+    assert [p["body"] for p in b.get_task(7)["posts"]] == ["w2 claimed task"]
+    indexes = {
+        r[0]
+        for r in b._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' "
+            "AND tbl_name = 'tasks' AND sql IS NOT NULL"
+        )
+    }
+    assert indexes == {"tasks_status", "tasks_board_status", "tasks_board_key"}
+    assert b._conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+    assert b._conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    with pytest.raises(BoardError, match="already used"):
+        b.post_task("lead", "dup", key="core")
+    # 'review' now passes the status CHECK; new ids continue past the old max.
+    new = b.post_task("lead", "reviewed", needs_review=True)["task"]
+    assert new["id"] > 9
+    b.claim("w3", new["id"])
+    assert b.complete("w3", new["id"], "ok")["status"] == "review"
+    b.close()
+
+    again = Board(db, clock=clock)
+    assert again.get_task(new["id"])["task"]["status"] == "review"
+    assert len(again.list_tasks(board="*")) == 4
     again.close()
