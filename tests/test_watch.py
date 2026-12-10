@@ -138,3 +138,21 @@ def test_review_status_and_reviewer_are_shown(tmp_path: Path) -> None:
     assert "needs a reviewer" in out
     assert f"review #{held['id']}" in out
     assert "review 2" in out
+
+
+def test_paused_board_shows_banner_and_drain_state(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    t = board.post_task("lead", "in flight")["task"]
+    board.claim("w1", t["id"])
+    board.pause_board("lead", reason="deploy")
+    board.close()
+
+    snap = snapshot(connect_readonly(db))
+    (main,) = snap.boards
+    assert main.paused
+    assert main.in_flight == 1
+    out = _text(render(snap, str(db)))
+    assert "PAUSED" in out
+    assert "deploy" in out
+    assert "draining, 1 in flight" in out

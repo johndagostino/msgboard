@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "MSGBOARD_DB=\"$CLAUDE_PROJECT_DIR/msgboard.db\" \"$CLAUDE_PROJECT_DIR/.venv/bin/python\" -m msgboard.hook",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

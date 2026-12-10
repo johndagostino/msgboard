@@ -1222,3 +1222,133 @@ def test_opening_pre_review_db_rebuilds_tasks_table(
     assert again.get_task(new["id"])["task"]["status"] == "review"
     assert len(again.list_tasks(board="*")) == 4
     again.close()
+
+
+# ---- pause / drain ---------------------------------------------------------
+
+
+def test_pause_stops_new_claims_but_in_flight_work_finishes(board: Board) -> None:
+    held = board.post_task("lead", "in flight")["task"]
+    waiting = board.post_task("lead", "queued")["task"]
+    board.claim("w1", held["id"])
+
+    (state,) = board.pause_board("lead", "main", reason="release freeze")
+
+    assert state["paused"] is True
+    assert state["in_flight"] == 1
+    assert board.claim_next("w2") is None
+    with pytest.raises(BoardError, match="paused by lead: release freeze"):
+        board.claim("w2", waiting["id"])
+    board.heartbeat("w1", held["id"])
+    board.post("w1", "almost there", task_id=held["id"])
+    board.claim("w1", held["id"])  # re-claiming what you hold is allowed
+    assert board.complete("w1", held["id"], "landed")["status"] == "done"
+    assert board.board_state("main")["in_flight"] == 0
+
+
+def test_pause_blocks_review_claims_but_not_approval(board: Board) -> None:
+    a = board.post_task("lead", "a", needs_review=True)["task"]
+    b = board.post_task("lead", "b", needs_review=True)["task"]
+    for t in (a, b):
+        board.claim("author", t["id"])
+        board.complete("author", t["id"], "done")
+    board.claim_next("rev", role="review")
+
+    board.pause_board("lead")
+
+    assert board.claim_next("rev2", role="review") is None
+    assert board.approve("rev", a["id"])["status"] == "done"
+
+
+def test_pause_posts_notice_and_resume_reopens(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.unread("w1")
+
+    board.pause_board("lead", reason="hotfix")
+    board.pause_board("lead", reason="again")  # already paused: no second notice
+    notices = [p for p in board.unread("w1") if p["kind"] == "paused"]
+    assert len(notices) == 1
+    assert "hotfix" in notices[0]["body"]
+    assert notices[0]["task_id"] is None
+
+    (state,) = board.resume_board("lead")
+    assert state["paused"] is False
+    assert [p["kind"] for p in board.unread("w1")] == ["resumed"]
+    assert board.claim_next("w1")["task"]["id"] == t["id"]  # type: ignore[index]
+
+
+def test_pause_is_per_board_and_star_pauses_all(board: Board) -> None:
+    board.create_board("ui", "lead")
+    ui = board.post_task("lead", "button", board="ui")["task"]
+
+    board.pause_board("lead", "main")
+    assert board.claim_next("w1", board="ui")["task"]["id"] == ui["id"]  # type: ignore[index]
+
+    board.post_task("lead", "form", board="ui")
+    states = board.pause_board("lead", "*")
+    assert {s["name"]: s["paused"] for s in states} == {"main": True, "ui": True}
+    assert board.claim_next("w2", board="ui") is None
+    listed = {b["name"]: b for b in board.list_boards()}
+    assert listed["ui"]["paused"] is True
+    assert listed["ui"]["pause_reason"] == ""
+    assert listed["ui"]["in_flight"] == 1
+
+    board.resume_board("lead", "*")
+    assert not any(b["paused"] for b in board.list_boards())
+    with pytest.raises(BoardError, match="no board named"):
+        board.pause_board("lead", "nope")
+
+
+def test_wait_for_work_returns_early_when_board_paused(
+    board: Board, fake_sleep: FakeSleep
+) -> None:
+    dep = board.post_task("lead", "dep", key="dep")["task"]
+    blocked = board.post_task("lead", "later", depends_on=["dep"])["task"]
+    board.claim("w1", dep["id"])
+    fake_sleep.on_sleep[2] = lambda: board.pause_board("lead", reason="stop")
+
+    res = board.wait_for("w2", until="any_ready", poll_s=1, sleep=fake_sleep)
+    assert res["satisfied"] is False
+    assert res["paused"] is True
+    assert "paused by lead: stop" in res["note"]
+    assert fake_sleep.calls == 2
+
+    ready = board.wait_for(
+        "w2", task_id=blocked["id"], until="ready", poll_s=1, sleep=fake_sleep
+    )
+    assert ready["satisfied"] is False
+    assert ready["paused"] is True
+
+
+def test_wait_for_drained(board: Board, other: Board, fake_sleep: FakeSleep) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w1", t["id"])
+    board.pause_board("lead")
+    fake_sleep.on_sleep[3] = lambda: other.complete("w1", t["id"], "ok")
+
+    res = board.wait_for("lead", until="drained", poll_s=1, sleep=fake_sleep)
+
+    assert res["satisfied"] is True
+    assert res["paused"] is True
+    assert fake_sleep.calls == 3
+    idle = board.wait_for("lead", until="drained", sleep=fake_sleep)
+    assert idle["satisfied"] is True
+
+
+def test_pause_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    raw = sqlite3.connect(db)
+    raw.execute(
+        "CREATE TABLE boards (name TEXT PRIMARY KEY, description TEXT NOT NULL "
+        "DEFAULT '', created_by TEXT NOT NULL, created_at REAL NOT NULL)"
+    )
+    raw.execute("INSERT INTO boards VALUES ('main', 'kept', 'x', 1)")
+    raw.commit()
+    raw.close()
+
+    b = Board(db)
+    Board(db).close()
+
+    (state,) = b.pause_board("lead")
+    assert state["paused"] is True
+    assert b.list_boards()[0]["description"] == "kept"

@@ -61,7 +61,8 @@ Waiting:
   claim_next_task. It returns as soon as the state is reached, or after
   timeout_s (max 600) with satisfied=false; call it again to keep waiting.
 - wait_for(task_id=N, until="done" | "ready" | "claimable" | "changed"), or
-  wait_for(board=B, until="any_ready" | "changed") with no task_id.
+  wait_for(board=B, until="any_ready" | "changed" | "drained") with no
+  task_id.
 - While you wait, the leases on every task you hold are renewed for you.
 
 Review:
@@ -73,6 +74,16 @@ Review:
   with post/heartbeat like any claim; a lapsed one returns to the queue).
 - The reviewer then calls approve_task (task done, dependents unblocked) or
   request_changes with notes (task reopens for work; read the notes first).
+
+Pausing (draining):
+- A lead can pause_board to stop new claims while letting work in flight
+  finish. On a paused board claim_next_task returns no task with
+  paused=true, and claim_task is refused (work and review alike).
+- If you hold a task when the board is paused: finish it and complete_task
+  (or release_task), then stop. Don't wait around for more work. wait_for on
+  claimable work (any_ready, ready, claimable) returns early with paused=true.
+- Leads watch the drain with wait_for(board=B, until="drained"), which returns
+  once nothing on the board is claimed or in review, then resume_board.
 """
 
 ALL_BOARDS: str = "*"
@@ -140,8 +151,33 @@ def create_board(agent: str, name: str, description: str = "") -> dict[str, Any]
 
 @mcp.tool()
 def list_boards(agent: str) -> dict[str, Any]:
-    """All boards with their task counts by status."""
+    """All boards with their task counts by status, whether each is paused,
+    and in_flight (tasks claimed or in review)."""
     return _with_inbox(agent, {"boards": _store().list_boards()})
+
+
+@mcp.tool()
+def pause_board(
+    agent: str, board: str = DEFAULT_BOARD, reason: str = ""
+) -> dict[str, Any]:
+    """Stop new claims on a board ("*" for every board) and let work in flight
+    drain: holders can still post, heartbeat and complete. Agents are told via
+    a 'paused' post. Follow with wait_for(board=..., until="drained")."""
+    try:
+        boards = _store().pause_board(agent, board, reason)
+    except BoardError as exc:
+        return _error(agent, exc)
+    return _with_inbox(agent, {"boards": boards}, board)
+
+
+@mcp.tool()
+def resume_board(agent: str, board: str = DEFAULT_BOARD) -> dict[str, Any]:
+    """Open a paused board ("*" for every board) to claims again."""
+    try:
+        boards = _store().resume_board(agent, board)
+    except BoardError as exc:
+        return _error(agent, exc)
+    return _with_inbox(agent, {"boards": boards}, board)
 
 
 @mcp.tool()
@@ -270,6 +306,20 @@ def claim_next_task(
     except BoardError as exc:
         return _error(agent, exc, board)
     if claimed is None:
+        try:
+            state = _store().board_state(board)
+        except BoardError as exc:
+            return _error(agent, exc, board)
+        if state["paused"]:
+            pause = state["pause"]
+            why = f": {pause['reason']}" if pause["reason"] else ""
+            payload: dict[str, Any] = {
+                "task": None,
+                "paused": True,
+                "note": f"board paused by {pause['paused_by']}{why}; finish any "
+                "task you hold, then stop",
+            }
+            return _with_inbox(agent, payload, board)
         note = (
             "no tasks awaiting review"
             if role == "review"
@@ -385,8 +435,11 @@ async def wait_for(
     With task_id, until: done | ready (open and unblocked) | claimable (ready,
     or its lease lapsed) | changed (updated or posted on). Without task_id,
     on `board`, until: any_ready (claim_next_task would give you a task) |
-    changed (any new post). timeout_s is capped at 600. Returns satisfied,
-    waited_s and the task. Leases you hold are renewed while you wait.
+    changed (any new post) | drained (nothing claimed or in review, for a
+    lead after pause_board). timeout_s is capped at 600. Returns satisfied,
+    waited_s and the task. Waits for claimable work end early with
+    paused=true if the board is paused. Leases you hold are renewed while you
+    wait.
     """
     # One server process serves every agent of a session: each DB poll runs
     # in a worker thread and the wait sleeps on the event loop, so other tool

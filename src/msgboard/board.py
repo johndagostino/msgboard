@@ -35,7 +35,9 @@ PLAN_FIELDS: frozenset[str] = frozenset(
 )
 CLAIM_ROLES: frozenset[str] = frozenset({"work", "review"})
 WAIT_TASK_STATES: frozenset[str] = frozenset({"done", "ready", "claimable", "changed"})
-WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed"})
+WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed", "drained"})
+# Waits that exist to find claimable work end early when the board is paused.
+WAIT_STOPS_ON_PAUSE: frozenset[str] = frozenset({"any_ready", "ready", "claimable"})
 MAX_WAIT_SECONDS: float = 600.0
 MIN_POLL_SECONDS: float = 0.01
 WAIT_RENEW_EVERY_S: float = 30.0
@@ -111,10 +113,13 @@ CREATE TABLE IF NOT EXISTS agents (
 );
 
 CREATE TABLE IF NOT EXISTS boards (
-    name        TEXT PRIMARY KEY,
-    description TEXT NOT NULL DEFAULT '',
-    created_by  TEXT NOT NULL,
-    created_at  REAL NOT NULL
+    name         TEXT PRIMARY KEY,
+    description  TEXT NOT NULL DEFAULT '',
+    created_by   TEXT NOT NULL,
+    created_at   REAL NOT NULL,
+    paused_at    REAL,
+    paused_by    TEXT,
+    pause_reason TEXT
 );
 
 -- Inbox read cursor per (agent, board). agents.last_read_id is legacy.
@@ -304,6 +309,14 @@ class Board:
                 )
             if "key" not in self._columns("tasks"):
                 conn.execute("ALTER TABLE tasks ADD COLUMN key TEXT")
+            board_cols = self._columns("boards")
+            for col, kind in (
+                ("paused_at", "REAL"),
+                ("paused_by", "TEXT"),
+                ("pause_reason", "TEXT"),
+            ):
+                if col not in board_cols:
+                    conn.execute(f"ALTER TABLE boards ADD COLUMN {col} {kind}")
             if not self._allows_review(conn):
                 self._rebuild_tasks(conn)
             for stmt in BOARD_INDEXES.strip().splitlines():
@@ -466,6 +479,44 @@ class Board:
     def _require_board(self, conn: sqlite3.Connection, name: str) -> None:
         if not self._board_exists(conn, name):
             raise BoardError(f"no board named {name!r}; create it with create_board")
+
+    @staticmethod
+    def _pause(conn: sqlite3.Connection, board: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT paused_at, paused_by, pause_reason FROM boards "
+            "WHERE name = ? AND paused_at IS NOT NULL",
+            (board,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "paused_at": row["paused_at"],
+            "paused_by": row["paused_by"],
+            "reason": row["pause_reason"] or "",
+        }
+
+    @staticmethod
+    def _in_flight(conn: sqlite3.Connection, board: str) -> int:
+        return int(
+            conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE board = ? "
+                "AND status IN ('claimed', 'review')",
+                (board,),
+            ).fetchone()[0]
+        )
+
+    @staticmethod
+    def _paused_message(board: str, pause: dict[str, Any]) -> str:
+        why = f": {pause['reason']}" if pause["reason"] else ""
+        return f"board {board!r} is paused by {pause['paused_by']}{why}"
+
+    def _refuse_if_paused(self, conn: sqlite3.Connection, board: str) -> None:
+        pause = self._pause(conn, board)
+        if pause is not None:
+            raise BoardError(
+                f"{self._paused_message(board, pause)}; no new claims until "
+                "resume_board"
+            )
 
     def _add_post(
         self,
@@ -697,20 +748,104 @@ class Board:
             "created_at": now,
         }
 
+    def _board_names(self, conn: sqlite3.Connection, board: str) -> list[str]:
+        if board == ALL_BOARDS:
+            return [r[0] for r in conn.execute("SELECT name FROM boards ORDER BY name")]
+        self._require_board(conn, board)
+        return [board]
+
+    def pause_board(
+        self, agent: str, board: str = DEFAULT_BOARD, reason: str = ""
+    ) -> list[dict[str, Any]]:
+        """Stop new claims (work and review) on a board, or every board with
+        ``"*"``. Claimed work carries on and can still be completed: the board
+        drains. Posts a 'paused' notice so agents hear about it. Pausing an
+        already paused board keeps the original pause."""
+        with self._tx() as conn:
+            self._touch_agent(conn, agent)
+            names = self._board_names(conn, board)
+            now = self._now()
+            for name in names:
+                if self._pause(conn, name) is not None:
+                    continue
+                conn.execute(
+                    "UPDATE boards SET paused_at = ?, paused_by = ?, "
+                    "pause_reason = ? WHERE name = ?",
+                    (now, agent, reason, name),
+                )
+                why = f": {reason}" if reason else ""
+                self._add_post(
+                    conn,
+                    None,
+                    agent,
+                    "paused",
+                    f"board paused by {agent}{why}. Finish and complete the task "
+                    "you hold; don't claim new work until the board is resumed.",
+                    name,
+                )
+            return [self._board_state(conn, name) for name in names]
+
+    def resume_board(
+        self, agent: str, board: str = DEFAULT_BOARD
+    ) -> list[dict[str, Any]]:
+        """Allow claims again on a board (or every board with ``"*"``)."""
+        with self._tx() as conn:
+            self._touch_agent(conn, agent)
+            names = self._board_names(conn, board)
+            for name in names:
+                if self._pause(conn, name) is None:
+                    continue
+                conn.execute(
+                    "UPDATE boards SET paused_at = NULL, paused_by = NULL, "
+                    "pause_reason = NULL WHERE name = ?",
+                    (name,),
+                )
+                self._add_post(
+                    conn,
+                    None,
+                    agent,
+                    "resumed",
+                    f"board resumed by {agent}; claims are open again",
+                    name,
+                )
+            return [self._board_state(conn, name) for name in names]
+
+    def _board_state(self, conn: sqlite3.Connection, board: str) -> dict[str, Any]:
+        pause = self._pause(conn, board)
+        return {
+            "name": board,
+            "paused": pause is not None,
+            "pause": pause,
+            "in_flight": self._in_flight(conn, board),
+        }
+
+    def board_state(self, board: str = DEFAULT_BOARD) -> dict[str, Any]:
+        """Whether a board is paused, and how many tasks are still claimed or
+        in review on it (0 = drained)."""
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._require_board(conn, board)
+            return self._board_state(conn, board)
+
     def list_boards(self) -> list[dict[str, Any]]:
         with self._tx() as conn:
             self._expire_leases(conn)
             rows = conn.execute(
                 "SELECT b.name, b.description, b.created_at, "
+                "b.paused_at IS NOT NULL AS paused, b.paused_by, b.pause_reason, "
                 "COALESCE(SUM(t.status = 'open'), 0) AS open, "
                 "COALESCE(SUM(t.status = 'claimed'), 0) AS claimed, "
                 "COALESCE(SUM(t.status = 'review'), 0) AS review, "
                 "COALESCE(SUM(t.status = 'done'), 0) AS done, "
-                "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned "
+                "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned, "
+                "COALESCE(SUM(t.status IN ('claimed', 'review')), 0) AS in_flight "
                 "FROM boards b LEFT JOIN tasks t ON t.board = b.name "
                 "GROUP BY b.name ORDER BY b.name"
             ).fetchall()
-        return [dict(r) for r in rows]
+        boards = [dict(r) for r in rows]
+        for b in boards:
+            b["paused"] = bool(b["paused"])
+        return boards
 
     def post_task(
         self,
@@ -872,6 +1007,8 @@ class Board:
                 )
             blockers = ", ".join(f"#{b['id']}" for b in task.blocked_by)
             held = task.status == "claimed" and task.claimed_by == agent
+            if not held:
+                self._refuse_if_paused(conn, task.board)
             if blockers and not force and not held:
                 raise BoardError(
                     f"task {task_id} is blocked by {blockers}; "
@@ -937,6 +1074,8 @@ class Board:
         with self._tx() as conn:
             self._require_board(conn, board)
             self._expire_leases(conn)
+            if self._pause(conn, board) is not None:
+                return None
             chosen = self._next_ready(conn, agent, avoid_overlaps, board)
         if chosen is None:
             return None
@@ -947,6 +1086,8 @@ class Board:
             self._require_board(conn, board)
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
+            if self._pause(conn, board) is not None:
+                return None
             row = conn.execute(
                 "SELECT * FROM tasks WHERE board = ? AND status = 'review' "
                 "AND reviewer IS NULL AND COALESCE(claimed_by, '') != ? "
@@ -1198,8 +1339,9 @@ class Board:
 
     def _wait_probe(
         self, agent: str, task_id: int | None, board: str, until: str
-    ) -> tuple[Any, Task | None]:
-        """One read of the state a wait watches: a change marker and a task."""
+    ) -> tuple[Any, Task | None, str | None]:
+        """One read of the state a wait watches: a change marker, a task, and
+        a pause message if the board being waited on is paused."""
         with self._tx() as conn:
             self._expire_leases(conn)
             if task_id is not None:
@@ -1207,14 +1349,26 @@ class Board:
                 count: int = conn.execute(
                     "SELECT COUNT(*) FROM posts WHERE task_id = ?", (task_id,)
                 ).fetchone()[0]
-                return (task.updated_at, count), task
+                return (
+                    (task.updated_at, count),
+                    task,
+                    self._pause_note(conn, task.board),
+                )
             self._require_board(conn, board)
+            paused = self._pause_note(conn, board)
             if until == "any_ready":
-                return None, self._next_ready(conn, agent, True, board)
+                ready = None if paused else self._next_ready(conn, agent, True, board)
+                return None, ready, paused
+            if until == "drained":
+                return self._in_flight(conn, board), None, paused
             max_id: int = conn.execute(
                 "SELECT COALESCE(MAX(id), 0) FROM posts WHERE board = ?", (board,)
             ).fetchone()[0]
-            return max_id, None
+            return max_id, None, paused
+
+    def _pause_note(self, conn: sqlite3.Connection, board: str) -> str | None:
+        pause = self._pause(conn, board)
+        return None if pause is None else self._paused_message(board, pause)
 
     def _renew_held(self, agent: str) -> list[int]:
         """Renew every lease ``agent`` holds, on any board.
@@ -1285,15 +1439,17 @@ class Board:
         poll: float,
     ) -> Generator[float, None, dict[str, Any]]:
         start = self._now()
-        baseline, _ = self._wait_probe(agent, task_id, board, until)
+        baseline, _, _ = self._wait_probe(agent, task_id, board, until)
         renew_every = min(WAIT_RENEW_EVERY_S, self.lease_seconds / 3)
         last_renew = start
         self._renew_held(agent)
         while True:
-            marker, task = self._wait_probe(agent, task_id, board, until)
+            marker, task, paused = self._wait_probe(agent, task_id, board, until)
             satisfied = self._wait_satisfied(agent, until, baseline, marker, task)
             note: str | None = None
-            if (
+            if not satisfied and paused is not None and until in WAIT_STOPS_ON_PAUSE:
+                note = f"{paused}; stop picking up work"
+            elif (
                 not satisfied
                 and task_id is not None
                 and task is not None
@@ -1310,6 +1466,8 @@ class Board:
                     "waited_s": round(elapsed, 3),
                     "task": task.to_dict() if task is not None else None,
                 }
+                if paused is not None:
+                    result["paused"] = True
                 if note is not None:
                     result["note"] = note
                 elif not satisfied:
@@ -1331,6 +1489,8 @@ class Board:
             return marker != baseline
         if until == "any_ready":
             return task is not None
+        if until == "drained":
+            return marker == 0
         if task is None:
             return False
         if until == "done":
@@ -1356,7 +1516,8 @@ class Board:
         Task states: done | ready (open and unblocked) | claimable (ready, or
         its lease lapsed) | changed (updated or posted on). Board states:
         any_ready (claim_next would hand this agent a task) | changed (any new
-        post). Returns {"satisfied", "waited_s", "task"}. Renews the leases
+        post) | drained (nothing claimed or in review). Waits for claimable
+        work (any_ready, ready, claimable) end early if the board is paused. Returns {"satisfied", "waited_s", "task"}. Renews the leases
         ``agent`` holds while it waits.
         """
         steps = self.wait_steps(

@@ -6,9 +6,10 @@ import argparse
 import datetime as dt
 import json
 import os
+import time
 from typing import Any
 
-from msgboard.board import Board
+from msgboard.board import Board, BoardError
 
 
 def _ts(epoch: float) -> str:
@@ -63,15 +64,47 @@ def _boards(b: Board) -> None:
     rows: list[dict[str, Any]] = b.list_boards()
     width: int = max((len(r["name"]) for r in rows), default=4)
     print(
-        f"{'name':<{width}}  {'open':>4} {'claimed':>7} {'done':>4} "
-        f"{'abandoned':>9}  description"
+        f"{'name':<{width}}  {'state':<6} {'open':>4} {'claimed':>7} "
+        f"{'review':>6} {'done':>4} {'abandoned':>9}  description"
     )
     for r in rows:
+        state: str = "paused" if r.get("paused") else "open"
         line: str = (
-            f"{r['name']:<{width}}  {r['open']:>4} {r['claimed']:>7} "
-            f"{r['done']:>4} {r['abandoned']:>9}  {r['description']}"
+            f"{r['name']:<{width}}  {state:<6} {r['open']:>4} {r['claimed']:>7} "
+            f"{r.get('review', 0):>6} {r['done']:>4} {r['abandoned']:>9}  "
+            f"{r['description']}"
         )
         print(line.rstrip())
+
+
+def _pause(b: Board, args: argparse.Namespace) -> None:
+    target: str = "*" if args.all else args.board
+    states: list[dict[str, Any]] = b.pause_board(args.agent, target, args.reason)
+    for st in states:
+        print(f"paused {st['name']}: {st['in_flight']} task(s) still in flight")
+    if args.wait:
+        _wait_drained(b, [st["name"] for st in states])
+
+
+def _wait_drained(b: Board, names: list[str], interval: float = 2.0) -> None:
+    """Block until nothing on these boards is claimed or in review."""
+    last: dict[str, int] = {}
+    while True:
+        flying: dict[str, int] = {n: b.board_state(n)["in_flight"] for n in names}
+        for name, count in flying.items():
+            if last.get(name) != count:
+                print(f"{_ts(time.time())} {name}: {count} in flight")
+        if not any(flying.values()):
+            print("drained")
+            return
+        last = flying
+        time.sleep(interval)
+
+
+def _resume(b: Board, args: argparse.Namespace) -> None:
+    target: str = "*" if args.all else args.board
+    for st in b.resume_board(args.agent, target):
+        print(f"resumed {st['name']}")
 
 
 async def _call(url: str, tool: str, arguments: dict[str, Any]) -> Any:
@@ -106,6 +139,23 @@ def main() -> None:
     show.add_argument("--feed", type=int, default=20)
     show.add_argument("--board", default=None, help="only this board")
     sub.add_parser("boards", help="list boards with task counts")
+    for name, helptext in (
+        ("pause", "stop new claims on a board; work in flight drains"),
+        ("resume", "open a paused board to claims again"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        target = sp.add_mutually_exclusive_group()
+        target.add_argument("--board", default="main")
+        target.add_argument("--all", action="store_true", help="every board")
+        sp.add_argument(
+            "--as",
+            dest="agent",
+            default=os.environ.get("MSGBOARD_AGENT", "human"),
+            help="name recorded as the pauser (default: human)",
+        )
+        if name == "pause":
+            sp.add_argument("--reason", default="")
+            sp.add_argument("--wait", action="store_true", help="block until drained")
     call = sub.add_parser("call", help="call a tool on a running HTTP board server")
     call.add_argument("tool")
     call.add_argument("arguments", nargs="?", default="{}", help="JSON object")
@@ -144,6 +194,15 @@ def main() -> None:
         return
     if args.cmd == "boards":
         _boards(Board(args.db))
+        return
+    if args.cmd in ("pause", "resume"):
+        board = Board(args.db)
+        try:
+            (_pause if args.cmd == "pause" else _resume)(board, args)
+        except BoardError as exc:
+            raise SystemExit(str(exc)) from exc
+        except KeyboardInterrupt:
+            print("stopped waiting; the board stays paused")
         return
 
     from msgboard.server import mcp

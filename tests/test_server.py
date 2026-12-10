@@ -446,3 +446,46 @@ def test_instructions_describe_review() -> None:
     text = server.INSTRUCTIONS
     for word in ("needs_review", 'role="review"', "approve_task", "request_changes"):
         assert word in text
+
+
+@pytest.mark.anyio
+async def test_pause_drain_and_resume_over_mcp(fast_wait_poll: None) -> None:
+    async with Client(server.mcp) as client:
+
+        async def call(tool: str, **args: object) -> dict:  # type: ignore[type-arg]
+            res = await client.call_tool(tool, args)
+            assert res.structured_content is not None
+            return res.structured_content
+
+        a = (await call("post_task", agent="lead", title="a"))["task"]
+        await call("post_task", agent="lead", title="b")
+        await call("claim_task", agent="w1", task_id=a["id"])
+
+        paused = await call("pause_board", agent="lead", reason="deploy")
+        assert paused["boards"][0]["in_flight"] == 1
+
+        nothing = await call("claim_next_task", agent="w2")
+        assert nothing["task"] is None
+        assert nothing["paused"] is True
+        assert "deploy" in nothing["note"]
+        assert any(p["kind"] == "paused" for p in nothing["inbox"])
+
+        early = await call("wait_for", agent="w2", until="any_ready", timeout_s=5)
+        assert early["satisfied"] is False
+        assert early["paused"] is True
+
+        await call("complete_task", agent="w1", task_id=a["id"], result="ok")
+        drained = await call("wait_for", agent="lead", until="drained", timeout_s=5)
+        assert drained["satisfied"] is True
+
+        boards = (await call("list_boards", agent="lead"))["boards"]
+        assert boards[0]["paused"] is True
+
+        await call("resume_board", agent="lead")
+        got = await call("claim_next_task", agent="w2")
+        assert got["task"]["title"] == "b"
+
+
+def test_instructions_explain_pausing() -> None:
+    for word in ("pause_board", "resume_board", "drained"):
+        assert word in server.INSTRUCTIONS

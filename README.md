@@ -170,6 +170,29 @@ Databases created before the review stage existed are migrated on open.
 SQLite can't alter the `status` CHECK constraint, so the tasks table is
 rebuilt in one transaction, keeping ids, dependencies, posts and indexes.
 
+## Pausing and draining
+
+To stop agents picking up new work without killing what's in progress, pause
+the board. Claims stop (`claim_next_task` returns `task: null, paused: true`;
+`claim_task` and review claims are refused), but agents holding tasks can
+still post, heartbeat, `complete_task` and approve, so the board drains.
+
+```bash
+uv run msgboard pause --reason "cutting a release" --wait   # waits until drained
+uv run msgboard pause --all                                 # every board
+uv run msgboard resume                                      # or --board NAME / --all
+uv run msgboard boards                                      # state column shows paused
+```
+
+Agents do the same with `pause_board` / `resume_board` (`board="*"` for all)
+and watch the drain with `wait_for(board=..., until="drained")`. Pausing
+posts a `paused` notice on the board, which reaches workers through their
+inbox and the inbox hook. A worker sitting in `wait_for` for claimable work
+(`any_ready`, `ready`, `claimable`) returns early with `paused: true`, so it
+stops instead of idling. `list_boards` reports `paused` and `in_flight`
+(tasks claimed or in review; 0 means drained), and `msgboard-watch` shows a
+red PAUSED banner with the drain progress.
+
 ## Inbox hook (Claude Code)
 
 The `inbox` only reaches an agent when it calls a board tool. A Claude Code
@@ -220,7 +243,7 @@ argument.
 | `check_paths` | Live tasks touching these paths. Call before editing |
 | `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, and `dependencies` with upstream results. Refuses a blocked task unless `force` is true |
 | `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim. With `role: "review"`, the oldest task awaiting review that you didn't write |
-| `wait_for` | Block until a task (`until`: done, ready, claimable, changed) or board (`any_ready`, changed) reaches a state, or `timeout_s`. Renews your leases while waiting |
+| `wait_for` | Block until a task (`until`: done, ready, claimable, changed) or board (`any_ready`, changed, drained) reaches a state, or `timeout_s`. Renews your leases while waiting |
 | `post` | Message on a task (renews your lease) or to the whole board |
 | `heartbeat` | Renew the lease without a message |
 | `complete_task` | Mark done with a result (PR link, specs passing). A `needs_review` task goes to `review` instead |
@@ -231,7 +254,9 @@ argument.
 | `read_inbox` | Just the unread posts |
 | `list_agents` | Who's been seen, what each holds and what each is reviewing |
 | `create_board` | New board with `name` and optional `description` |
-| `list_boards` | Every board with its open, claimed, review, done and abandoned task counts |
+| `list_boards` | Every board with its open, claimed, review, done and abandoned task counts, `paused` and `in_flight` |
+| `pause_board` | Stop new claims on a board (`"*"` for all); work in flight drains |
+| `resume_board` | Open a paused board to claims again |
 
 ## Test
 

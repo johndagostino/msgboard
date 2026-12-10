@@ -22,6 +22,7 @@ from typing import Any
 from rich import box
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
+from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -73,6 +74,16 @@ class BoardView:
     name: str
     description: str
     tasks: list[TaskView]
+    paused_by: str | None = None
+    pause_reason: str = ""
+
+    @property
+    def paused(self) -> bool:
+        return self.paused_by is not None
+
+    @property
+    def in_flight(self) -> int:
+        return sum(1 for t in self.tasks if t.status in ("claimed", "review"))
 
 
 @dataclass
@@ -115,9 +126,13 @@ def snapshot(
     has_board = "board" in task_cols
 
     descriptions: dict[str, str] = {}
+    pauses: dict[str, tuple[str, str]] = {}
     if "boards" in tables:
-        for r in conn.execute("SELECT name, description FROM boards ORDER BY name"):
+        has_pause = "paused_at" in _columns(conn, "boards")
+        for r in conn.execute("SELECT * FROM boards ORDER BY name"):
             descriptions[r["name"]] = r["description"]
+            if has_pause and r["paused_at"] is not None:
+                pauses[r["name"]] = (r["paused_by"] or "?", r["pause_reason"] or "")
 
     blocked: dict[int, list[int]] = {}
     if "task_deps" in tables:
@@ -161,6 +176,8 @@ def snapshot(
         BoardView(
             name=n,
             description=descriptions.get(n, ""),
+            paused_by=pauses[n][0] if n in pauses else None,
+            pause_reason=pauses[n][1] if n in pauses else "",
             tasks=sorted(
                 (
                     t
@@ -275,11 +292,21 @@ def render_board(view: BoardView) -> Panel:
         counts[label] = counts.get(label, 0) + 1
     summary = "  ".join(f"{k} {v}" for k, v in sorted(counts.items()))
     desc = f" [dim]{view.description}[/]" if view.description else ""
+    title = f"[bold]{view.name}[/]{desc}"
+    border = "blue"
+    if view.paused:
+        why = f": {escape(view.pause_reason)}" if view.pause_reason else ""
+        drain = f"draining, {view.in_flight} in flight" if view.in_flight else "drained"
+        title += (
+            f"  [bold red]⏸ PAUSED[/] [red]by {escape(view.paused_by or '?')}"
+            f"{why} ({drain})[/]"
+        )
+        border = "red"
     return Panel(
         table,
-        title=f"[bold]{view.name}[/]{desc}",
+        title=title,
         subtitle=f"[dim]{summary}[/]" if summary else None,
-        border_style="blue",
+        border_style=border,
     )
 
 
