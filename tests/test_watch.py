@@ -7,7 +7,15 @@ import pytest
 from rich.console import Console
 
 from msgboard.board import Board
-from msgboard.watch import connect_readonly, render, snapshot
+from msgboard.watch import (
+    connect_readonly,
+    follow,
+    posts_after,
+    render,
+    render_task,
+    snapshot,
+    task_thread,
+)
 
 LEGACY_SCHEMA: str = """
 CREATE TABLE tasks (
@@ -199,3 +207,106 @@ def test_snapshot_tolerates_db_without_signal_tables(tmp_path: Path) -> None:
     assert by_id[ui["id"]].blocked_by == [api["id"]]
     assert by_id[api["id"]].signals == []
     assert f"waits on #{api['id']}" in _text(render(snap, str(db)))
+
+
+def _thread_board(db: Path) -> tuple[int, str]:
+    board = Board(db, lease_seconds=300)
+    long_note = "first line of a long note\n" + " ".join(["word"] * 80) + " TAIL-END"
+    t = board.post_task(
+        "lead", "build api", body="make the api", needs_review=True, key="api"
+    )["task"]
+    board.claim("alice", t["id"])
+    board.post("alice", long_note, task_id=t["id"])
+    board.complete("alice", t["id"], "api done, see PR 7")
+    board.claim_next("rev", role="review")
+    board.request_changes("rev", t["id"], "please add tests for the error path")
+    board.close()
+    return t["id"], long_note
+
+
+def test_task_thread_shows_every_post_in_full(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    task_id, long_note = _thread_board(db)
+
+    thread = task_thread(connect_readonly(db), task_id)
+
+    assert thread is not None
+    kinds = [p["kind"] for p in thread.posts]
+    assert kinds[0] == "task"
+    assert "review_requested" in kinds
+    assert kinds[-1] == "changes_requested"
+    assert any(p["body"] == long_note for p in thread.posts)
+    out = _text(render_task(thread))
+    assert "make the api" in out
+    assert "TAIL-END" in out
+    assert "first line of a long note" in out
+    assert "[changes_requested]" in out
+    assert "please add tests for the error path" in out
+    assert "api done, see PR 7" in out
+
+
+def test_task_thread_missing_task(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    Board(db).close()
+    assert task_thread(connect_readonly(db), 99) is None
+
+
+def test_task_view_trims_to_newest_posts_that_fit(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    t = board.post_task("lead", "chatty")["task"]
+    for i in range(40):
+        board.post("w", f"note number {i}", task_id=t["id"])
+    board.close()
+    thread = task_thread(connect_readonly(db), t["id"])
+    assert thread is not None
+    console = Console(record=True, width=100, height=30)
+
+    console.print(render_task(thread, console, height=30))
+    out = console.export_text()
+
+    assert "note number 39" in out
+    assert "note number 0\n" not in out
+    assert "earlier posts" in out
+    assert len(out.splitlines()) <= 30
+
+
+def test_posts_after_filters_and_limits(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    board.create_board("other", "lead")
+    a = board.post_task("lead", "a")["task"]
+    board.post_task("lead", "b", board="other")
+    board.post("w", "on a", task_id=a["id"])
+    board.close()
+    conn = connect_readonly(db)
+
+    everything = posts_after(conn, 0)
+    assert [p["id"] for p in everything] == sorted(p["id"] for p in everything)
+    assert {p["task_title"] for p in everything} == {"a", "b"}
+    assert all(p["board"] == "main" for p in posts_after(conn, 0, board="main"))
+    assert [p["body"] for p in posts_after(conn, 0, task_id=a["id"])][-1] == "on a"
+    newest = posts_after(conn, 0, limit=1)
+    assert len(newest) == 1 and newest[0]["id"] == everything[-1]["id"]
+    assert posts_after(conn, everything[-1]["id"]) == []
+
+
+def test_follow_prints_backlog_then_new_posts_in_full(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    task_id, _ = _thread_board(db)
+    conn = connect_readonly(db)
+    console = Console(record=True, width=100)
+
+    follow(conn, console, task_id=task_id, interval=0, max_polls=1)
+    first = console.export_text()
+    writer = Board(db)
+    writer.post("alice", "added the tests NEW-POST", task_id=task_id)
+    writer.close()
+    follow(conn, console, backlog=1, interval=0, max_polls=1)
+    second = console.export_text()
+
+    assert "TAIL-END" in first
+    assert "please add tests for the error path" in first
+    assert "NEW-POST" in second
+    assert f"#{task_id} build api" in second
+    assert "TAIL-END" not in second

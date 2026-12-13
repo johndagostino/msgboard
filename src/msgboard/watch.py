@@ -23,6 +23,7 @@ from rich import box
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.markup import escape
+from rich.padding import Padding
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
@@ -33,6 +34,20 @@ STATUS_ORDER: dict[str, int] = {
     "open": 2,
     "done": 3,
     "abandoned": 4,
+}
+KIND_STYLES: dict[str, str] = {
+    "changes_requested": "bold red",
+    "approved": "bold green",
+    "review_requested": "bold magenta",
+    "review_claim": "magenta",
+    "done": "green",
+    "abandon": "red",
+    "blocked": "red",
+    "unblocked": "green",
+    "signal": "cyan",
+    "claim": "yellow",
+    "release": "yellow",
+    "task": "blue",
 }
 AUTHOR_COLORS: list[str] = [
     "cyan",
@@ -383,6 +398,197 @@ def render_agents(agents: list[dict[str, Any]]) -> Panel:
     return Panel(table, title="agents", border_style="green")
 
 
+@dataclass
+class TaskThread:
+    task: dict[str, Any]
+    view: TaskView
+    posts: list[dict[str, Any]]
+
+
+def task_thread(
+    conn: sqlite3.Connection, task_id: int, now: float | None = None
+) -> TaskThread | None:
+    """One task with every post made on it, oldest first."""
+    row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return None
+    task = dict(row)
+    snap = snapshot(conn, board=task.get("board"), post_limit=0, now=now)
+    view = next(t for b in snap.boards for t in b.tasks if t.id == task_id)
+    posts = [
+        dict(r)
+        for r in conn.execute(
+            "SELECT * FROM posts WHERE task_id = ? ORDER BY id", (task_id,)
+        )
+    ]
+    return TaskThread(task=task, view=view, posts=posts)
+
+
+def posts_after(
+    conn: sqlite3.Connection,
+    after_id: int,
+    board: str | None = None,
+    task_id: int | None = None,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    """Posts newer than ``after_id``, oldest first, with their task's title.
+
+    With ``limit``, only the newest ``limit`` of them.
+    """
+    clauses = ["p.id > ?"]
+    params: list[Any] = [after_id]
+    if board is not None and "board" in _columns(conn, "posts"):
+        clauses.append("p.board = ?")
+        params.append(board)
+    if task_id is not None:
+        clauses.append("p.task_id = ?")
+        params.append(task_id)
+    sql = (
+        "SELECT p.*, t.title AS task_title FROM posts p "
+        "LEFT JOIN tasks t ON t.id = p.task_id "
+        f"WHERE {' AND '.join(clauses)} ORDER BY p.id DESC"
+    )
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(limit)
+    return list(reversed([dict(r) for r in conn.execute(sql, params)]))
+
+
+def render_post(post: dict[str, Any], show_task: bool = True) -> RenderableType:
+    """One post in full: a header line, then the whole body, wrapped."""
+    stamp = dt.datetime.fromtimestamp(post["created_at"]).strftime("%H:%M:%S")
+    kind = post.get("kind", "note")
+    header = Text.assemble((stamp, "dim"), " ")
+    if show_task:
+        if post["task_id"]:
+            header.append(f"#{post['task_id']}", "bold")
+            if post.get("task_title"):
+                header.append(f" {post['task_title']}", "dim")
+        else:
+            header.append(post.get("board", "board"), "bold")
+        header.append("  ")
+    header.append(post["author"], author_style(post["author"]))
+    if kind != "note":
+        header.append(f"  [{kind}]", KIND_STYLES.get(kind, "bold"))
+    return Group(header, Padding(Text(post["body"]), (0, 0, 0, 2)))
+
+
+def _task_details(thread: TaskThread) -> Panel:
+    t, view = thread.task, thread.view
+    grid = Table.grid(padding=(0, 2))
+    grid.add_column(style="dim", no_wrap=True)
+    grid.add_column(ratio=1)
+    status = _status_cell(view)
+    who = _who_cell(view)
+    if who.plain:
+        status.append("  ").append_text(who)
+    lease = _lease_cell(view)
+    if lease.plain:
+        status.append("  lease ", style="dim").append_text(lease)
+    grid.add_row("status", status)
+    grid.add_row("board", Text(view.board))
+    grid.add_row("posted by", Text(t["created_by"], author_style(t["created_by"])))
+    if t.get("reviewed_by"):
+        grid.add_row("approved by", Text(t["reviewed_by"]))
+    if view.paths:
+        grid.add_row("paths", Text(", ".join(view.paths)))
+    specs = _json_list(t.get("specs"))
+    if specs:
+        grid.add_row("specs", Text(", ".join(specs)))
+    if view.signals:
+        grid.add_row("signals", Text(", ".join(view.signals), "cyan"))
+    if t.get("body"):
+        grid.add_row("", "")
+        grid.add_row("body", Text(t["body"]))
+    if t.get("result"):
+        grid.add_row("result", Text(t["result"]))
+    title = Text.assemble((f"#{view.id} ", "bold"))
+    if view.key:
+        title.append(f"{view.key} ", "bold cyan")
+    title.append(view.title, "bold")
+    return Panel(grid, title=title, title_align="left", border_style="blue")
+
+
+def render_task(
+    thread: TaskThread, console: Console | None = None, height: int | None = None
+) -> RenderableType:
+    """A task's details, then its whole thread.
+
+    Given a console and a height, keeps only the newest posts that fit, so a
+    full-screen view shows the latest of a long thread.
+    """
+    details = _task_details(thread)
+    posts = [render_post(p, show_task=False) for p in thread.posts]
+    hidden = 0
+    if console is not None and height is not None and posts:
+        opts = console.options.update(width=console.width - 4)
+        used = len(console.render_lines(details, console.options)) + 3
+        budget = max(0, height - used)
+        kept: list[RenderableType] = []
+        for r in reversed(posts):
+            lines = len(console.render_lines(r, opts)) + 1
+            if lines > budget and kept:
+                break
+            budget -= lines
+            kept.append(r)
+        hidden = len(posts) - len(kept)
+        posts = list(reversed(kept))
+    items: list[RenderableType] = []
+    if hidden:
+        items.append(
+            Text(f"… {hidden} earlier posts (use --follow to scroll)", "dim italic")
+        )
+    for i, r in enumerate(posts):
+        if i:
+            items.append(Text(""))
+        items.append(r)
+    if not items:
+        items.append(Text("(no posts yet)", style="dim"))
+    thread_panel = Panel(
+        Group(*items),
+        title=f"thread ({len(thread.posts)} posts)",
+        title_align="left",
+        border_style="magenta",
+    )
+    return Group(details, thread_panel)
+
+
+def follow(
+    conn: sqlite3.Connection,
+    console: Console,
+    board: str | None = None,
+    task_id: int | None = None,
+    backlog: int = 15,
+    interval: float = 1.0,
+    max_polls: int | None = None,
+) -> None:
+    """Print posts in full as they arrive, like ``tail -f``.
+
+    Starts with the newest ``backlog`` posts (a task's whole thread when
+    following one task). ``max_polls`` bounds the loop for tests.
+    """
+    limit = None if task_id is not None else backlog
+    last_id = 0
+    polls = 0
+    while True:
+        try:
+            posts = posts_after(conn, last_id, board, task_id, limit)
+        except sqlite3.OperationalError:
+            posts = []
+        for p in posts:
+            console.print(render_post(p, show_task=task_id is None))
+            console.print()
+            last_id = p["id"]
+        if last_id == 0 and limit is not None:
+            row = conn.execute("SELECT COALESCE(MAX(id), 0) FROM posts").fetchone()
+            last_id = row[0]
+        limit = None
+        polls += 1
+        if max_polls is not None and polls >= max_polls:
+            return
+        time.sleep(interval)
+
+
 def render(snap: Snapshot, db_path: str) -> RenderableType:
     stamp = dt.datetime.fromtimestamp(snap.taken_at).strftime("%H:%M:%S")
     header = Text.assemble(
@@ -409,6 +615,14 @@ def main() -> None:
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--posts", type=int, default=15, help="recent posts shown")
     parser.add_argument("--hide-done", action="store_true")
+    parser.add_argument(
+        "--task", type=int, help="show one task and its whole comment thread"
+    )
+    parser.add_argument(
+        "--follow",
+        action="store_true",
+        help="print each post in full as it arrives (with --task: that task only)",
+    )
     parser.add_argument("--once", action="store_true", help="print one frame, exit")
     args = parser.parse_args()
 
@@ -417,14 +631,37 @@ def main() -> None:
     except FileNotFoundError as exc:
         raise SystemExit(str(exc)) from exc
 
+    console = Console()
+    if args.task is not None and task_thread(conn, args.task) is None:
+        raise SystemExit(f"no task #{args.task}")
+    if args.follow:
+        try:
+            follow(conn, console, args.board, args.task, args.posts, args.interval)
+        except KeyboardInterrupt:
+            pass
+        return
+
     def frame() -> RenderableType:
         try:
+            if args.task is not None:
+                thread = task_thread(conn, args.task)
+                if thread is None:
+                    return Text(f"task #{args.task} is gone", style="yellow")
+                height = None if args.once else console.height - 1
+                return Group(
+                    Text.assemble(
+                        ("msgboard ", "bold"),
+                        (args.db, "dim"),
+                        "  ",
+                        ("ctrl-c to quit", "dim italic"),
+                    ),
+                    render_task(thread, console, height),
+                )
             snap = snapshot(conn, args.board, args.posts, args.hide_done)
         except sqlite3.OperationalError as exc:
             return Text(f"waiting for database: {exc}", style="yellow")
         return render(snap, args.db)
 
-    console = Console()
     if args.once:
         console.print(frame())
         return

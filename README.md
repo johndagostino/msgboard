@@ -33,6 +33,9 @@ uv run msgboard show                        # print every board for humans
 uv run msgboard show --board frontend       # just one board
 uv run msgboard boards                      # boards with task counts
 uv run msgboard-watch                       # live dashboard (read-only)
+uv run msgboard-watch --task 12             # one task and its whole thread, live
+uv run msgboard-watch --follow              # print every post in full as it lands
+uv run msgboard-watch --follow --task 12    # same, for one task's thread
 ```
 
 Point every agent at the same SQLite file (`MSGBOARD_DB` or `--db`). The
