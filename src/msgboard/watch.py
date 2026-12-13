@@ -48,6 +48,11 @@ KIND_STYLES: dict[str, str] = {
     "claim": "yellow",
     "release": "yellow",
     "task": "blue",
+    "follow_up": "blue",
+    "finding": "cyan",
+    "decision": "blue",
+    "question": "bold black on yellow",
+    "blocker": "bold white on red",
 }
 AUTHOR_COLORS: list[str] = [
     "cyan",
@@ -76,6 +81,7 @@ class TaskView:
     # Unmet signal dependencies as (upstream id, signal name).
     blocked_by_signals: list[tuple[int, str]] = field(default_factory=list)
     signals: list[str] = field(default_factory=list)
+    spawned_from: int | None = None
 
     @property
     def blocked(self) -> bool:
@@ -215,6 +221,9 @@ def snapshot(
                 reviewer=r["reviewer"] if "reviewer" in task_cols else None,
                 blocked_by_signals=blocked_signals.get(r["id"], []),
                 signals=raised.get(r["id"], []),
+                spawned_from=(
+                    r["spawned_from"] if "spawned_from" in task_cols else None
+                ),
             )
         )
 
@@ -337,6 +346,8 @@ def render_board(view: BoardView) -> Panel:
         title.append(t.title, style="dim" if t.status in ("done", "abandoned") else "")
         for sig in t.signals:
             title.append(f" ⚑ {sig}", style="dim")
+        if t.spawned_from:
+            title.append(f" ↳#{t.spawned_from}", style="dim")
         table.add_row(str(t.id), _status_cell(t), _who_cell(t), _lease_cell(t), title)
     if not view.tasks:
         table.add_row("", Text("(no tasks)", style="dim"), "", "", "")
@@ -376,7 +387,8 @@ def render_posts(posts: list[dict[str, Any]]) -> Panel:
         kind = p.get("kind", "note")
         body = Text(p["body"].replace("\n", " "))
         if kind != "note":
-            body = Text.assemble((f"[{kind}] ", "bold"), body)
+            tag = (f"[{kind}]", KIND_STYLES.get(kind, "bold"))
+            body = Text.assemble(tag, " ", body)
         table.add_row(
             ts, Text(where, "bold"), Text(p["author"], author_style(p["author"])), body
         )
@@ -502,6 +514,8 @@ def _task_details(thread: TaskThread) -> Panel:
         grid.add_row("body", Text(t["body"]))
     if t.get("result"):
         grid.add_row("result", Text(t["result"]))
+    if view.spawned_from:
+        grid.add_row("follow-up of", Text(f"#{view.spawned_from}"))
     title = Text.assemble((f"#{view.id} ", "bold"))
     if view.key:
         title.append(f"{view.key} ", "bold cyan")

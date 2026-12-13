@@ -40,6 +40,8 @@ DEFAULT_RENEW_INTERVAL: float = 60.0
 MAX_IDENTITIES: int = 500
 MAX_BODY: int = 160
 MAX_LINES: int = 20
+# Kinds that ask the reader to act; shown first and in capitals.
+URGENT_KINDS: tuple[str, ...] = ("blocker", "question")
 _MSGBOARD_TOOL = re.compile(r"^mcp__(?:.+_)?msgboard__[a-z_]+$")
 # `msgboard call <tool> '<json>'`, or a shell wrapper such as `mb <tool> '<json>'`.
 _CLI_CALL = re.compile(r"(?:\bmsgboard\s+call|\bmb)\s+([a-z_]+)\s+'([^']*)'")
@@ -175,13 +177,17 @@ def _summarise(agent: str, posts: list[dict[str, Any]]) -> str:
             "(read with read_inbox / get_task for detail):"
         )
     ]
-    for p in posts[:MAX_LINES]:
+    urgent: list[dict[str, Any]] = [p for p in posts if p.get("kind") in URGENT_KINDS]
+    rest: list[dict[str, Any]] = [p for p in posts if p.get("kind") not in URGENT_KINDS]
+    for p in (urgent + rest)[:MAX_LINES]:
         body: str = " ".join(str(p.get("body", "")).split())
         if len(body) > MAX_BODY:
             body = body[: MAX_BODY - 1] + "…"
         where: str = f"#{p['task_id']}" if p.get("task_id") else "board"
+        kind: str = str(p.get("kind"))
+        label: str = kind.upper() if kind in URGENT_KINDS else kind
         lines.append(
-            f"- [{p.get('board')} {where}] {p.get('author')} ({p.get('kind')}): {body}"
+            f"- [{p.get('board')} {where}] {p.get('author')} ({label}): {body}"
         )
     if len(posts) > MAX_LINES:
         lines.append(f"- ... and {len(posts) - MAX_LINES} more")

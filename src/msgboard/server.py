@@ -39,6 +39,11 @@ Workflow:
    (workspace, commit conventions, what to put in the result). Follow them.
 5. Finish with complete_task (summarise the result, e.g. PR link), or
    release_task if you are giving it back.
+6. Write back to the board, not just to whoever launched you. Work you find
+   but won't do becomes a task: complete_task(follow_ups=[...]) or
+   post_task(from_task=N). Findings, questions, blockers and decisions go
+   on the task they concern with post(kind=...). The board is the record;
+   a final reply only needs to point at task ids.
 Read the `inbox` in each response: it holds what other agents posted on that
 board since you last looked.
 
@@ -229,10 +234,11 @@ def post_task(
     paths: list[str] | None = None,
     specs: list[str] | None = None,
     priority: int = 0,
-    board: str = DEFAULT_BOARD,
+    board: str | None = None,
     key: str | None = None,
     depends_on: list[int | str] | None = None,
     needs_review: bool = False,
+    from_task: int | None = None,
 ) -> dict[str, Any]:
     """Post a new task to a board (default "main"; it must already exist).
 
@@ -244,6 +250,9 @@ def post_task(
     (or is done).
     needs_review: completing the task sends it to review; it is done only when
     another agent approves it.
+    from_task: the task you were working when you found this one. The link is
+    recorded (spawned_from / follow_ups) and posted on that task, and an
+    omitted board defaults to that task's board.
     Returns the task plus any live tasks on the same board whose paths overlap.
     """
     try:
@@ -258,10 +267,11 @@ def post_task(
             key=key,
             depends_on=depends_on,
             needs_review=needs_review,
+            from_task=from_task,
         )
     except BoardError as exc:
-        return _error(agent, exc, board)
-    return _with_inbox(agent, created, board)
+        return _error(agent, exc, board or DEFAULT_BOARD)
+    return _with_inbox(agent, created, created["task"]["board"])
 
 
 @mcp.tool()
@@ -375,14 +385,23 @@ def claim_next_task(
 
 @mcp.tool()
 def post(
-    agent: str, body: str, task_id: int | None = None, board: str = DEFAULT_BOARD
+    agent: str,
+    body: str,
+    task_id: int | None = None,
+    board: str = DEFAULT_BOARD,
+    kind: str = "note",
 ) -> dict[str, Any]:
     """Post a message, on a task or to a whole board (omit task_id). With a
     task_id the task's board is used. Posting on a task you hold renews your
-    lease."""
+    lease.
+
+    kind: note (default) | finding (something you learned others should
+    know) | question (needs an answer from the lead or task author) |
+    blocker (you can't go on without someone else acting) | decision (a call
+    you made, and why). Questions and blockers are highlighted to watchers."""
     scope: str = board if task_id is None else _task_board(task_id)
     try:
-        posted = _store().post(agent, body, task_id, board=board)
+        posted = _store().post(agent, body, task_id, kind=kind, board=board)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, posted, scope)
@@ -413,12 +432,23 @@ def raise_signal(agent: str, task_id: int, name: str, note: str = "") -> dict[st
 
 
 @mcp.tool()
-def complete_task(agent: str, task_id: int, result: str) -> dict[str, Any]:
+def complete_task(
+    agent: str,
+    task_id: int,
+    result: str,
+    follow_ups: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Mark a task done. result: what changed, PR link, specs now passing.
-    A needs_review task goes to 'review' instead, until a reviewer approves."""
+    A needs_review task goes to 'review' instead, until a reviewer approves.
+
+    follow_ups: work you found but didn't do, as task objects (title
+    required; body, paths, specs, priority, key, depends_on, needs_review, as
+    in post_plan). They are posted on this task's board in the same
+    transaction, linked to this task; the returned task lists their ids in
+    follow_ups. A bad follow-up rejects the whole call."""
     scope: str = _task_board(task_id)
     try:
-        done = _store().complete(agent, task_id, result)
+        done = _store().complete(agent, task_id, result, follow_ups)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, {"task": done}, scope)

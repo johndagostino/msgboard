@@ -634,3 +634,37 @@ async def test_board_instructions_over_mcp() -> None:
             "update_board", {"agent": "lead", "board": "nope", "instructions": "x"}
         )
         assert "error" in missing.structured_content
+
+
+@pytest.mark.anyio
+async def test_follow_ups_and_post_kinds_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        made = await client.call_tool("post_task", {"agent": "lead", "title": "pr"})
+        task_id = made.structured_content["task"]["id"]
+        await client.call_tool("claim_task", {"agent": "w", "task_id": task_id})
+
+        q = await client.call_tool(
+            "post",
+            {"agent": "w", "task_id": task_id, "body": "ok?", "kind": "question"},
+        )
+        assert "error" not in q.structured_content
+        bad = await client.call_tool(
+            "post", {"agent": "w", "task_id": task_id, "body": "x", "kind": "nope"}
+        )
+        assert "invalid post kind" in bad.structured_content["error"]
+
+        spawned = await client.call_tool(
+            "post_task", {"agent": "w", "title": "side bug", "from_task": task_id}
+        )
+        assert spawned.structured_content["task"]["spawned_from"] == task_id
+
+        done = await client.call_tool(
+            "complete_task",
+            {
+                "agent": "w",
+                "task_id": task_id,
+                "result": "done",
+                "follow_ups": [{"title": "later"}],
+            },
+        )
+        assert len(done.structured_content["task"]["follow_ups"]) == 2

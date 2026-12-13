@@ -1753,3 +1753,89 @@ def test_renew_held_extends_every_lease_the_agent_holds(
     assert board.get_task(a["id"])["task"]["status"] == "claimed"
     assert board.get_task(b["id"])["task"]["status"] == "claimed"
     assert board.get_task(other["id"])["task"]["status"] == "open"
+
+
+# ---- follow-ups and post kinds ----------------------------------------------
+
+
+def test_post_task_from_task_links_and_defaults_to_parent_board(
+    board: Board,
+) -> None:
+    board.create_board("rfc", "lead")
+    parent = board.post_task("lead", "pr 1", board="rfc")["task"]
+    board.claim("alice", parent["id"])
+
+    child = board.post_task(
+        "alice", "fix flaky test", paths=["tests/x"], from_task=parent["id"]
+    )["task"]
+    elsewhere = board.post_task(
+        "alice", "infra ticket", from_task=parent["id"], board="main"
+    )["task"]
+
+    assert child["board"] == "rfc" and child["spawned_from"] == parent["id"]
+    assert elsewhere["board"] == "main"
+    got = board.get_task(parent["id"])
+    assert got["task"]["follow_ups"] == [child["id"], elsewhere["id"]]
+    notes = [p["body"] for p in got["posts"] if p["kind"] == "follow_up"]
+    assert notes == [
+        f"spawned follow-up #{child['id']}: fix flaky test",
+        f"spawned follow-up #{elsewhere['id']} on board 'main': infra ticket",
+    ]
+    with pytest.raises(BoardError):
+        board.post_task("alice", "x", from_task=9999)
+
+
+def test_complete_posts_follow_ups_atomically(board: Board) -> None:
+    t = board.post_task("lead", "pr", paths=["docs/a.md"])["task"]
+    board.claim("alice", t["id"])
+
+    with pytest.raises(BoardError, match="follow-up 1 needs a title"):
+        board.complete("alice", t["id"], "done", [{"title": "ok"}, {"body": "x"}])
+    assert board.get_task(t["id"])["task"]["status"] == "claimed"
+    assert len(board.list_tasks()) == 1  # nothing posted
+
+    done = board.complete(
+        "alice",
+        t["id"],
+        "applied 3 comments",
+        [
+            {"key": "tf", "title": "check terraform var", "priority": 3},
+            {"title": "update runbook", "depends_on": ["tf"]},
+        ],
+    )
+
+    assert done["status"] == "done"
+    tf, runbook = (board.get_task(i)["task"] for i in done["follow_ups"])
+    assert tf["spawned_from"] == t["id"] and tf["priority"] == 3 and tf["ready"]
+    assert runbook["depends_on"] == [tf["id"]] and not runbook["ready"]
+
+
+def test_follow_ups_on_review_task_post_when_sent_to_review(board: Board) -> None:
+    t = board.post_task("lead", "contract", needs_review=True)["task"]
+    board.claim("alice", t["id"])
+    sent = board.complete("alice", t["id"], "v1", [{"title": "docs for contract"}])
+    assert sent["status"] == "review" and len(sent["follow_ups"]) == 1
+
+
+def test_post_kinds_are_validated(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.post("alice", "is the schema frozen?", t["id"], kind="question")
+    assert board.get_task(t["id"])["posts"][-1]["kind"] == "question"
+    with pytest.raises(BoardError, match="invalid post kind"):
+        board.post("alice", "x", t["id"], kind="done")
+
+
+def test_spawned_from_column_migrates_onto_existing_db(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    b = Board(db)
+    t = b.post_task("lead", "x")["task"]
+    b.close()
+    raw = sqlite3.connect(db)
+    raw.execute("ALTER TABLE tasks DROP COLUMN spawned_from")
+    raw.commit()
+    raw.close()
+
+    again = Board(db)
+    assert again.get_task(t["id"])["task"]["spawned_from"] is None
+    child = again.post_task("lead", "y", from_task=t["id"])["task"]
+    assert child["spawned_from"] == t["id"]

@@ -267,6 +267,18 @@ def test_cli_driven_agent_gets_renewal_and_inbox(
     assert _lease_left(db, task) > 800
 
 
+def test_questions_and_blockers_come_first(db: str) -> None:
+    hook.handle(mb_call("lead", board="v3"), db, now=100)
+    b = Board(db)
+    t: int = b.post_task("lead", "t", board="v3")["task"]["id"]
+    b.post("w", "fyi", t)
+    b.post("w", "which schema?", t, kind="question")
+    text: str = context(hook.handle(other_call(), db, now=200))
+    lines: list[str] = text.splitlines()
+    assert "(QUESTION): which schema?" in lines[1]
+    assert "fyi" in text
+
+
 def test_print_config(tmp_path: Path) -> None:
     cfg: dict[str, Any] = hook.config(str(tmp_path / "b.db"))
     entry: dict[str, Any] = cfg["hooks"]["PostToolUse"][0]

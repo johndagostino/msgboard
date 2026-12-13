@@ -310,3 +310,20 @@ def test_follow_prints_backlog_then_new_posts_in_full(tmp_path: Path) -> None:
     assert "NEW-POST" in second
     assert f"#{task_id} build api" in second
     assert "TAIL-END" not in second
+
+
+def test_follow_ups_and_questions_render(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    parent = board.post_task("lead", "pr")["task"]
+    child = board.post_task("w", "side bug", from_task=parent["id"])["task"]
+    board.post("w", "which schema?", parent["id"], kind="question")
+    board.close()
+
+    conn = connect_readonly(db)
+    out = _text(render(snapshot(conn), str(db)))
+    assert f"side bug ↳#{parent['id']}" in out
+    assert "[question] which schema?" in out
+    thread = task_thread(conn, child["id"])
+    assert thread is not None
+    assert f"#{parent['id']}" in _text(render_task(thread))

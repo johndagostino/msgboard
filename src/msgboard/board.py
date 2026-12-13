@@ -34,7 +34,12 @@ SIGNAL_NAME_RE: re.Pattern[str] = BOARD_NAME_RE
 PLAN_FIELDS: frozenset[str] = frozenset(
     {"title", "body", "paths", "specs", "priority", "key", "depends_on", "needs_review"}
 )
+PLAN_FIELDS_LIST: str = ", ".join(sorted(PLAN_FIELDS))
 CLAIM_ROLES: frozenset[str] = frozenset({"work", "review"})
+# Kinds agents may give their own posts; other kinds are written by the board.
+POST_KINDS: frozenset[str] = frozenset(
+    {"note", "finding", "question", "blocker", "decision"}
+)
 WAIT_TASK_STATES: frozenset[str] = frozenset(
     {"done", "ready", "claimable", "changed", "signal"}
 )
@@ -68,7 +73,8 @@ CREATE TABLE IF NOT EXISTS {name} (
     updated_at    REAL NOT NULL,
     needs_review  INTEGER NOT NULL DEFAULT 0,
     reviewer      TEXT,
-    reviewed_by   TEXT
+    reviewed_by   TEXT,
+    spawned_from  INTEGER
 );
 """
 TASK_COLUMNS: tuple[str, ...] = (
@@ -90,6 +96,7 @@ TASK_COLUMNS: tuple[str, ...] = (
     "needs_review",
     "reviewer",
     "reviewed_by",
+    "spawned_from",
 )
 TASKS_STATUS_INDEX: str = "CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status)"
 
@@ -201,6 +208,8 @@ class Task:
     reviewed_by: str | None = field(default=None)
     signals: list[dict[str, Any]] = field(default_factory=list)
     signal_deps: list[dict[str, Any]] = field(default_factory=list)
+    spawned_from: int | None = field(default=None)
+    follow_ups: list[int] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -360,6 +369,8 @@ class Board:
                     conn.execute(f"ALTER TABLE boards ADD COLUMN {col} {kind}")
             if not self._allows_review(conn):
                 self._rebuild_tasks(conn)
+            if "spawned_from" not in self._columns("tasks"):
+                conn.execute("ALTER TABLE tasks ADD COLUMN spawned_from INTEGER")
             for stmt in BOARD_INDEXES.strip().splitlines():
                 conn.execute(stmt)
             conn.execute(
@@ -486,6 +497,13 @@ class Board:
             )
         ]
         sig_rows = self._signal_dep_rows(self._conn, row["id"])
+        follow_ups = [
+            r[0]
+            for r in self._conn.execute(
+                "SELECT id FROM tasks WHERE spawned_from = ? ORDER BY id",
+                (row["id"],),
+            )
+        ]
         blocked_by = [
             {
                 "id": d["id"],
@@ -541,6 +559,8 @@ class Board:
                 }
                 for d in sig_rows
             ],
+            spawned_from=row["spawned_from"],
+            follow_ups=follow_ups,
         )
 
     @staticmethod
@@ -720,6 +740,7 @@ class Board:
         priority: int,
         key: str | None,
         needs_review: bool = False,
+        spawned_from: Task | None = None,
     ) -> int:
         if key is not None:
             validate_task_key(key)
@@ -734,8 +755,8 @@ class Board:
         now = self._now()
         cur = conn.execute(
             "INSERT INTO tasks (title, body, specs, paths, priority, board, key, "
-            "needs_review, created_by, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "needs_review, spawned_from, created_by, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 title,
                 body,
@@ -745,13 +766,27 @@ class Board:
                 board,
                 key,
                 int(needs_review),
+                None if spawned_from is None else spawned_from.id,
                 author,
                 now,
                 now,
             ),
         )
         task_id = _rowid(cur)
-        self._add_post(conn, task_id, author, "task", f"posted task: {title}", board)
+        origin = "" if spawned_from is None else f" (follow-up of #{spawned_from.id})"
+        self._add_post(
+            conn, task_id, author, "task", f"posted task: {title}{origin}", board
+        )
+        if spawned_from is not None:
+            where = "" if board == spawned_from.board else f" on board {board!r}"
+            self._add_post(
+                conn,
+                spawned_from.id,
+                author,
+                "follow_up",
+                f"spawned follow-up #{task_id}{where}: {title}",
+                spawned_from.board,
+            )
         return task_id
 
     def _add_deps(
@@ -1062,14 +1097,21 @@ class Board:
         paths: list[str] | None = None,
         specs: list[str] | None = None,
         priority: int = 0,
-        board: str = DEFAULT_BOARD,
+        board: str | None = None,
         key: str | None = None,
         depends_on: list[int | str] | None = None,
         needs_review: bool = False,
+        from_task: int | None = None,
     ) -> dict[str, Any]:
+        """Post a task. ``from_task`` marks it as a follow-up found while
+        working that task: it records the link, posts it on the parent, and
+        (when ``board`` is omitted) puts the new task on the parent's board."""
         paths = [_norm(p) for p in (paths or []) if _norm(p)]
         specs = specs or []
         with self._tx() as conn:
+            parent = None if from_task is None else self._get(conn, from_task)
+            if board is None:
+                board = DEFAULT_BOARD if parent is None else parent.board
             self._require_board(conn, board)
             self._expire_leases(conn)
             self._touch_agent(conn, author)
@@ -1084,6 +1126,7 @@ class Board:
                 priority,
                 key,
                 needs_review,
+                parent,
             )
             self._add_deps(conn, task_id, depends_on or [], board)
             self._check_cycles(conn, [task_id])
@@ -1091,6 +1134,54 @@ class Board:
                 "task": self._get(conn, task_id).to_dict(),
                 "overlapping_tasks": self._live_overlaps(conn, paths, task_id, board),
             }
+
+    def _insert_plan(
+        self,
+        conn: sqlite3.Connection,
+        author: str,
+        board: str,
+        tasks: list[dict[str, Any]],
+        spawned_from: Task | None = None,
+        what: str = "plan task",
+    ) -> list[int]:
+        """Insert tasks whose depends_on may name each other's keys (forward
+        references allowed). Raises, rolling back the caller's transaction, on
+        a bad field, reference or cycle."""
+        if not isinstance(tasks, list):
+            raise BoardError(f"{what}s must be a list of task objects")
+        ids: list[int] = []
+        for n, spec in enumerate(tasks):
+            if not isinstance(spec, dict):
+                raise BoardError(f"{what} {n} is not an object")
+            unknown = set(spec) - PLAN_FIELDS
+            if unknown:
+                raise BoardError(
+                    f"{what} {n} has unknown fields {sorted(unknown)}; "
+                    f"allowed: {PLAN_FIELDS_LIST}"
+                )
+            title = spec.get("title")
+            if not isinstance(title, str) or not title.strip():
+                raise BoardError(f"{what} {n} needs a title")
+            paths = [_norm(p) for p in (spec.get("paths") or []) if _norm(p)]
+            ids.append(
+                self._insert_task(
+                    conn,
+                    author,
+                    board,
+                    title,
+                    spec.get("body") or "",
+                    paths,
+                    list(spec.get("specs") or []),
+                    int(spec.get("priority") or 0),
+                    spec.get("key"),
+                    bool(spec.get("needs_review", False)),
+                    spawned_from,
+                )
+            )
+        for task_id, spec in zip(ids, tasks, strict=True):
+            self._add_deps(conn, task_id, spec.get("depends_on") or [], board)
+        self._check_cycles(conn, ids)
+        return ids
 
     def post_plan(
         self, author: str, tasks: list[dict[str, Any]], board: str = DEFAULT_BOARD
@@ -1106,37 +1197,7 @@ class Board:
             self._require_board(conn, board)
             self._expire_leases(conn)
             self._touch_agent(conn, author)
-            ids: list[int] = []
-            for n, spec in enumerate(tasks):
-                if not isinstance(spec, dict):
-                    raise BoardError(f"plan task {n} is not an object")
-                unknown = set(spec) - PLAN_FIELDS
-                if unknown:
-                    raise BoardError(
-                        f"plan task {n} has unknown fields {sorted(unknown)}; "
-                        f"allowed: {sorted(PLAN_FIELDS)}"
-                    )
-                title = spec.get("title")
-                if not isinstance(title, str) or not title.strip():
-                    raise BoardError(f"plan task {n} needs a title")
-                paths = [_norm(p) for p in (spec.get("paths") or []) if _norm(p)]
-                ids.append(
-                    self._insert_task(
-                        conn,
-                        author,
-                        board,
-                        title,
-                        spec.get("body") or "",
-                        paths,
-                        list(spec.get("specs") or []),
-                        int(spec.get("priority") or 0),
-                        spec.get("key"),
-                        bool(spec.get("needs_review", False)),
-                    )
-                )
-            for task_id, spec in zip(ids, tasks, strict=True):
-                self._add_deps(conn, task_id, spec.get("depends_on") or [], board)
-            self._check_cycles(conn, ids)
+            ids = self._insert_plan(conn, author, board, tasks)
             return {"tasks": [self._get(conn, i).to_dict() for i in ids]}
 
     def list_tasks(
@@ -1344,8 +1405,12 @@ class Board:
         """Post a message. Posting on a task you hold renews the lease.
 
         With a task_id the post goes to that task's board, whatever ``board``
-        says.
+        says. ``kind`` is one of POST_KINDS.
         """
+        if kind not in POST_KINDS:
+            raise BoardError(
+                f"invalid post kind {kind!r}; use one of {sorted(POST_KINDS)}"
+            )
         with self._tx() as conn:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
@@ -1380,7 +1445,13 @@ class Board:
         return {"task_id": task_id, "lease_expires_in_s": self.lease_seconds}
 
     def _finish(
-        self, agent: str, task_id: int, status: str, kind: str, text: str
+        self,
+        agent: str,
+        task_id: int,
+        status: str,
+        kind: str,
+        text: str,
+        follow_ups: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         with self._tx() as conn:
             self._expire_leases(conn)
@@ -1397,6 +1468,10 @@ class Board:
                 (status, agent if status == "done" else None, text, now, task_id),
             )
             self._add_post(conn, task_id, agent, kind, text, task.board)
+            if follow_ups:
+                self._insert_plan(
+                    conn, agent, task.board, follow_ups, task, "follow-up"
+                )
             self._notify_dependents(conn, task, status, text)
             return self._get(conn, task_id).to_dict()
 
@@ -1517,11 +1592,20 @@ class Board:
                 "already_raised": False,
             }
 
-    def complete(self, agent: str, task_id: int, result: str) -> dict[str, Any]:
+    def complete(
+        self,
+        agent: str,
+        task_id: int,
+        result: str,
+        follow_ups: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Mark a task done, or for a needs_review task, hand it to review.
 
         A task going to review keeps its author in claimed_by and stores the
         result; its dependents stay blocked until a reviewer approves.
+
+        ``follow_ups`` (task objects, as in post_plan) are posted on the
+        task's board in the same transaction, linked to it via spawned_from.
         """
         with self._tx() as conn:
             self._expire_leases(conn)
@@ -1531,7 +1615,7 @@ class Board:
                 f"task {task_id} is already awaiting review; a reviewer approves it"
             )
         if not task.needs_review:
-            return self._finish(agent, task_id, "done", "done", result)
+            return self._finish(agent, task_id, "done", "done", result, follow_ups)
         with self._tx() as conn:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
@@ -1549,6 +1633,10 @@ class Board:
                 (agent, result, self._now(), task_id),
             )
             self._add_post(conn, task_id, agent, "review_requested", result, task.board)
+            if follow_ups:
+                self._insert_plan(
+                    conn, agent, task.board, follow_ups, task, "follow-up"
+                )
             return self._get(conn, task_id).to_dict()
 
     def _reviewing(self, conn: sqlite3.Connection, agent: str, task_id: int) -> Task:

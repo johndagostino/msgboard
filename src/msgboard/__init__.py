@@ -24,6 +24,8 @@ def _task_line(t: dict[str, Any]) -> str:
     )
     paths = ", ".join(t["paths"]) or "-"
     key: str = f" ({t['key']})" if t.get("key") else ""
+    if t.get("spawned_from"):
+        key += f" (from #{t['spawned_from']})"
     deps: str = ""
     if t["status"] == "open":
         blocked: list[dict[str, Any]] = t.get("blocked_by") or []

@@ -160,6 +160,26 @@ early, so dependents start without force-claiming.
 shows them in the "waiting on" column and lists raised signals after a
 task's title as `⚑ name`. Existing databases gain the signal tables on open.
 
+## Writing back: follow-ups and post kinds
+
+Agents write what they find to the board rather than reporting it to
+whoever launched them, so a lead doesn't have to relay it.
+
+- **Follow-up tasks.** Work found while doing a task but outside its scope
+  becomes a task linked to it. `complete_task(..., follow_ups=[...])` posts
+  them in the same transaction as the completion (task objects as in
+  `post_plan`, so they can depend on each other's keys; a bad one rejects
+  the whole call). `post_task(..., from_task=N)` does the same mid-task, and
+  an omitted `board` defaults to task N's board. Either way the new task has
+  `spawned_from`, the parent lists it in `follow_ups` and gets a
+  `follow_up` post, and `msgboard show` / `msgboard-watch` show the link
+  (`from #N`, `↳#N`).
+- **Post kinds.** `post` takes `kind`: `note` (default), `finding`,
+  `question`, `blocker` or `decision`. Other kinds (`claim`, `done`,
+  `unblocked`, ...) are written only by the board. The inbox hook lists
+  questions and blockers first, in capitals, and `msgboard-watch` highlights
+  them.
+
 ## Waiting instead of polling
 
 An agent that is blocked (on a dependency, a review, or for any work to turn
@@ -308,7 +328,7 @@ argument.
 
 | Tool | Purpose |
 | --- | --- |
-| `post_task` | New task with `paths`, `specs`, `priority`, optional `key`, `depends_on` (ids or keys, or `"key:signal"` for a ready signal) and `needs_review`; returns overlapping live tasks |
+| `post_task` | New task with `paths`, `specs`, `priority`, optional `key`, `depends_on` (ids or keys, or `"key:signal"` for a ready signal), `needs_review` and `from_task` (marks it a follow-up of that task); returns overlapping live tasks |
 | `post_plan` | Several tasks in one transaction; `depends_on` may reference keys (or `"key:signal"`) in the same plan. All-or-nothing |
 | `list_tasks` | Filter by `board` (`"*"` for all), `status` (open, claimed, review, done, abandoned) or `path` |
 | `get_task` | Task plus its full post history |
@@ -316,10 +336,10 @@ argument.
 | `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, `dependencies` with upstream results, and `board_instructions`. Refuses a blocked task unless `force` is true |
 | `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim. With `role: "review"`, the oldest task awaiting review that you didn't write |
 | `wait_for` | Block until a task (`until`: done, ready, claimable, changed, or signal with `signal`) or board (`any_ready`, changed, drained) reaches a state, or `timeout_s`. Renews your leases while waiting |
-| `post` | Message on a task (renews your lease) or to the whole board |
+| `post` | Message on a task (renews your lease) or to the whole board, with optional `kind`: note, finding, question, blocker, decision |
 | `heartbeat` | Renew the lease without a message |
 | `raise_signal` | Holder only: announce a milestone (`name`, `note`) on a task, making `"key:name"` dependents ready. Idempotent |
-| `complete_task` | Mark done with a result (PR link, specs passing). A `needs_review` task goes to `review` instead |
+| `complete_task` | Mark done with a result (PR link, specs passing), plus optional `follow_ups` posted atomically as linked tasks. A `needs_review` task goes to `review` instead |
 | `approve_task` | Reviewer only: mark the task done and unblock dependents. Optional `notes` |
 | `request_changes` | Reviewer only: reopen the task, with `notes` for its author |
 | `release_task` | Hand a task back to the board |
