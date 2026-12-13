@@ -8,7 +8,9 @@ it fires inside a subagent, ``agent_id``. Printing
 result; plain stdout is not shown to the model for PostToolUse.
 
 msgboard tool calls teach the hook who is calling (``tool_input.agent``) and
-which boards they use. Every other tool call:
+which boards they use. So do Bash calls that drive a board through the CLI
+(``msgboard call <tool> '<json>'`` or an ``mb <tool> '<json>'`` wrapper), for
+sessions that reach the board over HTTP. Every other tool call:
 
 - delivers that agent's unread posts, at most once per
   ``MSGBOARD_HOOK_INTERVAL`` seconds;
@@ -39,6 +41,8 @@ MAX_IDENTITIES: int = 500
 MAX_BODY: int = 160
 MAX_LINES: int = 20
 _MSGBOARD_TOOL = re.compile(r"^mcp__(?:.+_)?msgboard__[a-z_]+$")
+# `msgboard call <tool> '<json>'`, or a shell wrapper such as `mb <tool> '<json>'`.
+_CLI_CALL = re.compile(r"(?:\bmsgboard\s+call|\bmb)\s+([a-z_]+)\s+'([^']*)'")
 
 
 def state_path(db_path: str) -> Path:
@@ -128,6 +132,20 @@ def _boards_used(event: dict[str, Any], db_path: str) -> list[str]:
         return []
     finally:
         b.close()
+
+
+def cli_calls(command: str) -> list[dict[str, Any]]:
+    """The arguments of each msgboard CLI call in a shell command that names
+    an agent."""
+    calls: list[dict[str, Any]] = []
+    for match in _CLI_CALL.finditer(command):
+        try:
+            args: Any = json.loads(match.group(2))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(args, dict) and isinstance(args.get("agent"), str):
+            calls.append(args)
+    return calls
 
 
 def _learn(event: dict[str, Any], db_path: str, now: float) -> None:
@@ -239,6 +257,16 @@ def handle(
     if is_msgboard_tool(tool_name):
         _learn(event, db_path, now)
         return None
+    if tool_name == "Bash":
+        command: Any = (event.get("tool_input") or {}).get("command")
+        calls = cli_calls(command) if isinstance(command, str) else []
+        if calls:
+            # The CLI printed the response, inbox included: learn, don't inject.
+            for args in calls:
+                _learn(
+                    {**event, "tool_input": args, "tool_response": None}, db_path, now
+                )
+            return None
     return _on_activity(event, db_path, now, interval, renew_interval)
 
 

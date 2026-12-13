@@ -217,6 +217,56 @@ def test_renewal_is_throttled_and_needs_a_known_agent(
     assert calls == ["alice", "alice"]
 
 
+def bash_call(command: str, session: str = "s1") -> dict[str, Any]:
+    return {
+        "session_id": session,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": command},
+        "tool_response": {"stdout": '{"inbox": []}'},
+    }
+
+
+MB_DEF: str = (
+    "mb(){ uv run --no-sync --directory /x/msgboard msgboard call \"$@\"; }; "
+)
+
+
+def test_cli_calls_parse_msgboard_call_and_mb_wrapper() -> None:
+    cmd: str = (
+        MB_DEF
+        + "mb claim_task '{\"agent\":\"triage\",\"task_id\":1}' && "
+        + "msgboard call post '{\"agent\":\"triage\",\"board\":\"b\"}'; "
+        + "mb post 'not json'; mb list_tasks '{\"board\":\"b\"}'"
+    )
+    assert hook.cli_calls(cmd) == [
+        {"agent": "triage", "task_id": 1},
+        {"agent": "triage", "board": "b"},
+    ]
+    assert hook.cli_calls("ls -la; echo mb") == []
+
+
+def test_cli_driven_agent_gets_renewal_and_inbox(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MSGBOARD_LEASE_SECONDS", "900")
+    b = Board(db, lease_seconds=30)
+    task: int = b.post_task("lead", "triage", board="v3")["task"]["id"]
+    b.claim("triage", task)
+
+    learned = hook.handle(
+        bash_call(MB_DEF + f"mb claim_task '{{\"agent\":\"triage\",\"task_id\":{task}}}'"),
+        db,
+        now=100,
+    )
+    assert learned is None  # the CLI already printed the inbox
+    b.post("lead", "scope changed", board="v3")
+
+    text: str = context(hook.handle(other_call(), db, now=200, renew_interval=60))
+    assert "scope changed" in text and "for triage" in text
+    assert _lease_left(db, task) > 800
+
+
 def test_print_config(tmp_path: Path) -> None:
     cfg: dict[str, Any] = hook.config(str(tmp_path / "b.db"))
     entry: dict[str, Any] = cfg["hooks"]["PostToolUse"][0]
