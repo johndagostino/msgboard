@@ -8,9 +8,16 @@ it fires inside a subagent, ``agent_id``. Printing
 result; plain stdout is not shown to the model for PostToolUse.
 
 msgboard tool calls teach the hook who is calling (``tool_input.agent``) and
-which boards they use; every other tool call delivers that agent's unread posts
-at most once per ``MSGBOARD_HOOK_INTERVAL`` seconds. Any error is swallowed: a
-hook must never break the tool call it rides on.
+which boards they use. Every other tool call:
+
+- delivers that agent's unread posts, at most once per
+  ``MSGBOARD_HOOK_INTERVAL`` seconds;
+- renews the lease on every task the agent holds, at most once per
+  ``MSGBOARD_HOOK_RENEW_INTERVAL`` seconds. An agent using tools is alive, so
+  long stretches of git or editing work don't let its claim lapse. The new
+  lease runs ``MSGBOARD_LEASE_SECONDS`` (match the server's setting).
+
+Any error is swallowed: a hook must never break the tool call it rides on.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from pathlib import Path
 from typing import IO, Any
 
 DEFAULT_INTERVAL: float = 20.0
+DEFAULT_RENEW_INTERVAL: float = 60.0
 MAX_IDENTITIES: int = 500
 MAX_BODY: int = 160
 MAX_LINES: int = 20
@@ -61,6 +69,7 @@ def _locked_state(path: Path) -> Iterator[dict[str, Any]]:
             state = {}
         state.setdefault("identities", {})
         state.setdefault("checked", {})
+        state.setdefault("renewed", {})
         yield state
         _write(fh, state)
 
@@ -71,7 +80,8 @@ def _write(fh: IO[str], state: dict[str, Any]) -> None:
         keep = sorted(idents, key=lambda k: idents[k].get("seen", 0))[-MAX_IDENTITIES:]
         state["identities"] = {k: idents[k] for k in keep}
         agents: set[str] = {v["agent"] for v in state["identities"].values()}
-        state["checked"] = {a: t for a, t in state["checked"].items() if a in agents}
+        for stamp in ("checked", "renewed"):
+            state[stamp] = {a: t for a, t in state[stamp].items() if a in agents}
     fh.seek(0)
     fh.truncate()
     fh.write(json.dumps(state, separators=(",", ":")))
@@ -160,9 +170,14 @@ def _summarise(agent: str, posts: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def _deliver(
-    event: dict[str, Any], db_path: str, now: float, interval: float
+def _on_activity(
+    event: dict[str, Any],
+    db_path: str,
+    now: float,
+    interval: float,
+    renew_interval: float,
 ) -> str | None:
+    """Renew the agent's leases and deliver its unread posts, each when due."""
     path: Path = state_path(db_path)
     if not path.exists() or not os.path.exists(db_path):
         return None
@@ -172,17 +187,31 @@ def _deliver(
             return None
         agent: str = entry["agent"]
         boards: list[str] = list(entry.get("boards") or [])
-        last: float = float(state["checked"].get(agent, 0))
-        if not boards or now - last < interval:
-            return None
-        state["checked"][agent] = now
-    from msgboard.board import Board
+        deliver: bool = bool(boards) and (
+            now - float(state["checked"].get(agent, 0)) >= interval
+        )
+        renew: bool = now - float(state["renewed"].get(agent, 0)) >= renew_interval
+        if deliver:
+            state["checked"][agent] = now
+        if renew:
+            state["renewed"][agent] = now
+    if not deliver and not renew:
+        return None
+    from msgboard.board import DEFAULT_LEASE_SECONDS, Board
 
-    b = Board(db_path)
+    b = Board(
+        db_path,
+        lease_seconds=int(
+            _env_float("MSGBOARD_LEASE_SECONDS", float(DEFAULT_LEASE_SECONDS))
+        ),
+    )
+    posts: list[dict[str, Any]] = []
     try:
-        posts: list[dict[str, Any]] = []
-        for board in boards:
-            posts.extend(b.unread(agent, board=board))
+        if renew:
+            b.renew_held(agent)
+        if deliver:
+            for board in boards:
+                posts.extend(b.unread(agent, board=board))
     finally:
         b.close()
     if not posts:
@@ -202,6 +231,7 @@ def handle(
     db_path: str,
     now: float | None = None,
     interval: float = DEFAULT_INTERVAL,
+    renew_interval: float = DEFAULT_RENEW_INTERVAL,
 ) -> str | None:
     """Process one hook event; returns the stdout payload, if any."""
     now = time.time() if now is None else now
@@ -209,14 +239,14 @@ def handle(
     if is_msgboard_tool(tool_name):
         _learn(event, db_path, now)
         return None
-    return _deliver(event, db_path, now, interval)
+    return _on_activity(event, db_path, now, interval, renew_interval)
 
 
-def _interval() -> float:
+def _env_float(name: str, default: float) -> float:
     try:
-        return float(os.environ.get("MSGBOARD_HOOK_INTERVAL", DEFAULT_INTERVAL))
+        return float(os.environ.get(name, default))
     except ValueError:
-        return DEFAULT_INTERVAL
+        return default
 
 
 def run(db_path: str | None = None, stdin: IO[str] | None = None) -> int:
@@ -225,7 +255,14 @@ def run(db_path: str | None = None, stdin: IO[str] | None = None) -> int:
         db: str = db_path or os.environ.get("MSGBOARD_DB", "msgboard.db")
         event: Any = json.loads((stdin or sys.stdin).read() or "{}")
         if isinstance(event, dict):
-            out: str | None = handle(event, db, interval=_interval())
+            out: str | None = handle(
+                event,
+                db,
+                interval=_env_float("MSGBOARD_HOOK_INTERVAL", DEFAULT_INTERVAL),
+                renew_interval=_env_float(
+                    "MSGBOARD_HOOK_RENEW_INTERVAL", DEFAULT_RENEW_INTERVAL
+                ),
+            )
             if out:
                 sys.stdout.write(out + "\n")
     except Exception:  # noqa: BLE001, S110 - a hook must never fail the tool call

@@ -170,6 +170,53 @@ def test_throttled_per_agent(db: str, monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls == ["alice", "alice"]
 
 
+def _lease_left(db: str, task_id: int) -> int:
+    b = Board(db)
+    try:
+        return int(b.get_task(task_id)["task"]["lease_remaining_s"])
+    finally:
+        b.close()
+
+
+def test_activity_renews_held_leases(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MSGBOARD_LEASE_SECONDS", "900")
+    b = Board(db, lease_seconds=30)
+    mine: int = b.post_task("lead", "mine", board="v3")["task"]["id"]
+    theirs: int = b.post_task("lead", "theirs", board="v3")["task"]["id"]
+    b.claim("alice", mine)
+    b.claim("bob", theirs)
+    hook.handle(mb_call("alice", tool="claim_task", task_id=mine), db, now=100)
+
+    hook.handle(other_call(), db, now=200, renew_interval=60)
+
+    assert _lease_left(db, mine) > 800
+    assert _lease_left(db, theirs) <= 30
+
+
+def test_renewal_is_throttled_and_needs_a_known_agent(
+    db: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+    real = Board.renew_held
+
+    def spy(self: Board, agent: str) -> list[int]:
+        calls.append(agent)
+        return real(self, agent)
+
+    monkeypatch.setattr(Board, "renew_held", spy)
+    hook.handle(other_call(), db, now=100)
+    assert calls == []  # nobody has used msgboard in this session yet
+
+    hook.handle(mb_call("alice", board="v3"), db, now=100)
+    hook.handle(other_call(), db, now=110, renew_interval=60)
+    hook.handle(other_call(), db, now=150, renew_interval=60)
+    hook.handle(other_call(), db, now=171, renew_interval=60)
+    hook.handle(other_call(session="s2"), db, now=500, renew_interval=60)
+    assert calls == ["alice", "alice"]
+
+
 def test_print_config(tmp_path: Path) -> None:
     cfg: dict[str, Any] = hook.config(str(tmp_path / "b.db"))
     entry: dict[str, Any] = cfg["hooks"]["PostToolUse"][0]

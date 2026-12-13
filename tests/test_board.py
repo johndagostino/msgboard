@@ -1362,6 +1362,7 @@ def test_pause_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
     (state,) = b.pause_board("lead")
     assert state["paused"] is True
     assert b.list_boards()[0]["description"] == "kept"
+    assert b.list_boards()[0]["instructions"] == ""
 
 
 def test_claim_response_carries_review_notes_even_after_inbox_read_them(
@@ -1691,3 +1692,64 @@ def test_existing_db_gains_signal_tables_without_rebuild(tmp_path: Path) -> None
     got = reopened.get_task(t["id"])["task"]
     assert got["title"] == "kept" and got["signals"] == []
     reopened.post_task("lead", "d", depends_on=["kept:ready"])
+
+
+# ---- board instructions -----------------------------------------------------
+
+
+def test_claims_carry_board_instructions(board: Board) -> None:
+    board.create_board("rfc", "lead", instructions="work in a git worktree")
+    t = board.post_task("lead", "pr 1", board="rfc", needs_review=True)["task"]
+    plain = board.post_task("lead", "m")["task"]
+
+    claimed = board.claim_next("alice", board="rfc")
+    assert claimed is not None
+    assert claimed["board_instructions"] == "work in a git worktree"
+    assert board.claim("bob", plain["id"])["board_instructions"] == ""
+
+    board.complete("alice", t["id"], "done")
+    review = board.claim_next("rev", board="rfc", role="review")
+    assert review is not None
+    assert review["board_instructions"] == "work in a git worktree"
+    listed = {b["name"]: b for b in board.list_boards()}
+    assert listed["rfc"]["instructions"] == "work in a git worktree"
+
+
+def test_update_board_changes_instructions_and_announces_them(board: Board) -> None:
+    board.create_board("rfc", "lead", description="docs PRs")
+    board.unread("alice", board="rfc")
+
+    updated = board.update_board("lead", "rfc", instructions="never merge")
+    assert updated["instructions"] == "never merge"
+    assert updated["description"] == "docs PRs"
+    (note,) = board.unread("alice", board="rfc")
+    assert note["kind"] == "instructions" and "never merge" in note["body"]
+
+    board.update_board("lead", "rfc", description="RFC PRs")
+    assert board.unread("alice", board="rfc") == []
+    t = board.post_task("lead", "x", board="rfc")["task"]
+    assert board.claim("alice", t["id"])["board_instructions"] == "never merge"
+
+    board.update_board("lead", "rfc", instructions="")
+    assert "cleared" in board.unread("alice", board="rfc")[-1]["body"]
+    with pytest.raises(BoardError, match="create_board"):
+        board.update_board("lead", "nope", instructions="x")
+
+
+def test_renew_held_extends_every_lease_the_agent_holds(
+    board: Board, clock: Clock
+) -> None:
+    a = board.post_task("lead", "a")["task"]
+    b = board.post_task("lead", "b")["task"]
+    other = board.post_task("lead", "c")["task"]
+    board.claim("alice", a["id"])
+    board.claim("alice", b["id"])
+    board.claim("bob", other["id"])
+
+    clock.now += 50
+    assert sorted(board.renew_held("alice")) == [a["id"], b["id"]]
+    clock.now += 50
+
+    assert board.get_task(a["id"])["task"]["status"] == "claimed"
+    assert board.get_task(b["id"])["task"]["status"] == "claimed"
+    assert board.get_task(other["id"])["task"]["status"] == "open"

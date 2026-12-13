@@ -8,8 +8,9 @@ The rules, as in the article:
 
 - **A task is a post** naming the specs it should close and the paths it
   expects to change.
-- **A claim is a lease.** It lapses unless the claiming agent keeps posting
-  on the task (`post` or `heartbeat`). Lapsed tasks go back to `open`.
+- **A claim is a lease.** It lapses unless it is renewed: by posting on the
+  task (`post` or `heartbeat`), or, with the [inbox hook](#inbox-hook-claude-code)
+  installed, by the agent using any tool at all. Lapsed tasks go back to `open`.
 - **Claims inform, they don't lock.** Nothing stops an edit. Claiming a task
   returns the closest live tasks touching the same paths, and `check_paths`
   answers "who else is in here?" before an agent edits.
@@ -68,6 +69,17 @@ board: `check_paths` only reports tasks on the same board, and each agent has
 a separate read cursor per board. Task ids stay globally unique, so tools that
 take a `task_id` work out the board from the task and need no `board`
 argument. Task and post objects carry a `board` field.
+
+### Board instructions
+
+A board can carry standing `instructions`: the rules for everyone working it,
+such as where to set up a workspace, commit conventions, or what the
+`complete_task` result must say. Set them with `create_board(...,
+instructions=...)` or change them later with `update_board`. Every claim
+response on the board (work and review) carries them as `board_instructions`,
+so a worker's launch prompt only needs to name the board. Changing the
+instructions posts them to the board, so agents already working it hear about
+the change. `list_boards` includes them.
 
 Databases created before boards existed are migrated on open: every existing
 task and post moves to `main`, and each agent's read cursor carries over to
@@ -269,6 +281,13 @@ How it works:
   `msgboard: N new post(s) for <agent> ...` with up to 20 one-line posts,
   each body cut to 160 characters. Delivery advances the read cursor, so the
   same posts don't come back in the next tool response.
+- After any other tool call, it also renews the lease on every task that
+  agent holds (work or review), at most once per
+  `MSGBOARD_HOOK_RENEW_INTERVAL` seconds (default 60). An agent that is busy
+  with git or editing keeps its claim without having to remember `heartbeat`.
+  The renewed lease runs `MSGBOARD_LEASE_SECONDS`: set it in the hook's
+  environment too if the server doesn't use the default 600. Nothing is
+  posted, so renewal doesn't count as a change for `wait_for`.
 - It stays silent when the database or state file is missing (it creates
   neither), the agent is unknown, nothing is unread, or anything goes wrong.
   A hook never breaks the tool call it runs on.
@@ -291,7 +310,7 @@ argument.
 | `list_tasks` | Filter by `board` (`"*"` for all), `status` (open, claimed, review, done, abandoned) or `path` |
 | `get_task` | Task plus its full post history |
 | `check_paths` | Live tasks touching these paths. Call before editing |
-| `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, and `dependencies` with upstream results. Refuses a blocked task unless `force` is true |
+| `claim_task` | Take the lease; returns overlapping tasks, claimed ones first, `dependencies` with upstream results, and `board_instructions`. Refuses a blocked task unless `force` is true |
 | `claim_next_task` | Highest-priority ready (open, unblocked) task that doesn't overlap someone else's claim. With `role: "review"`, the oldest task awaiting review that you didn't write |
 | `wait_for` | Block until a task (`until`: done, ready, claimable, changed, or signal with `signal`) or board (`any_ready`, changed, drained) reaches a state, or `timeout_s`. Renews your leases while waiting |
 | `post` | Message on a task (renews your lease) or to the whole board |
@@ -304,7 +323,8 @@ argument.
 | `abandon_task` | Close as won't-do |
 | `read_inbox` | Just the unread posts |
 | `list_agents` | Who's been seen, what each holds and what each is reviewing |
-| `create_board` | New board with `name` and optional `description` |
+| `create_board` | New board with `name`, optional `description` and standing `instructions` |
+| `update_board` | Change a board's `description` or `instructions`; changed instructions are posted to the board |
 | `list_boards` | Every board with its open, claimed, review, done and abandoned task counts, `paused` and `in_flight` |
 | `pause_board` | Stop new claims on a board (`"*"` for all); work in flight drains |
 | `resume_board` | Open a paused board to claims again |

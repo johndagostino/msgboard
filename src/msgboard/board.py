@@ -122,7 +122,8 @@ CREATE TABLE IF NOT EXISTS boards (
     created_at   REAL NOT NULL,
     paused_at    REAL,
     paused_by    TEXT,
-    pause_reason TEXT
+    pause_reason TEXT,
+    instructions TEXT NOT NULL DEFAULT ''
 );
 
 -- Inbox read cursor per (agent, board). agents.last_read_id is legacy.
@@ -353,6 +354,7 @@ class Board:
                 ("paused_at", "REAL"),
                 ("paused_by", "TEXT"),
                 ("pause_reason", "TEXT"),
+                ("instructions", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if col not in board_cols:
                     conn.execute(f"ALTER TABLE boards ADD COLUMN {col} {kind}")
@@ -882,7 +884,11 @@ class Board:
     # ---- public API -------------------------------------------------------
 
     def create_board(
-        self, name: str, created_by: str, description: str = ""
+        self,
+        name: str,
+        created_by: str,
+        description: str = "",
+        instructions: str = "",
     ) -> dict[str, Any]:
         validate_board_name(name)
         with self._tx() as conn:
@@ -891,16 +897,63 @@ class Board:
                 raise BoardError(f"board {name!r} already exists")
             now = self._now()
             conn.execute(
-                "INSERT INTO boards (name, description, created_by, created_at) "
-                "VALUES (?, ?, ?, ?)",
-                (name, description, created_by, now),
+                "INSERT INTO boards (name, description, created_by, created_at, "
+                "instructions) VALUES (?, ?, ?, ?, ?)",
+                (name, description, created_by, now, instructions),
             )
         return {
             "name": name,
             "description": description,
+            "instructions": instructions,
             "created_by": created_by,
             "created_at": now,
         }
+
+    def update_board(
+        self,
+        agent: str,
+        board: str,
+        description: str | None = None,
+        instructions: str | None = None,
+    ) -> dict[str, Any]:
+        """Change a board's description and/or standing instructions; None
+        leaves a field as it is. New instructions are announced with a post."""
+        with self._tx() as conn:
+            self._touch_agent(conn, agent)
+            self._require_board(conn, board)
+            if description is not None:
+                conn.execute(
+                    "UPDATE boards SET description = ? WHERE name = ?",
+                    (description, board),
+                )
+            if instructions is not None:
+                conn.execute(
+                    "UPDATE boards SET instructions = ? WHERE name = ?",
+                    (instructions, board),
+                )
+                self._add_post(
+                    conn,
+                    None,
+                    agent,
+                    "instructions",
+                    f"board instructions updated by {agent}: {instructions}"
+                    if instructions
+                    else f"board instructions cleared by {agent}",
+                    board,
+                )
+            row = conn.execute(
+                "SELECT name, description, instructions, created_by, created_at "
+                "FROM boards WHERE name = ?",
+                (board,),
+            ).fetchone()
+        return dict(row)
+
+    @staticmethod
+    def _instructions(conn: sqlite3.Connection, board: str) -> str:
+        row = conn.execute(
+            "SELECT instructions FROM boards WHERE name = ?", (board,)
+        ).fetchone()
+        return str(row["instructions"] or "") if row else ""
 
     def _board_names(self, conn: sqlite3.Connection, board: str) -> list[str]:
         if board == ALL_BOARDS:
@@ -985,7 +1038,7 @@ class Board:
         with self._tx() as conn:
             self._expire_leases(conn)
             rows = conn.execute(
-                "SELECT b.name, b.description, b.created_at, "
+                "SELECT b.name, b.description, b.instructions, b.created_at, "
                 "b.paused_at IS NOT NULL AS paused, b.paused_by, b.pause_reason, "
                 "COALESCE(SUM(t.status = 'open'), 0) AS open, "
                 "COALESCE(SUM(t.status = 'claimed'), 0) AS claimed, "
@@ -1187,6 +1240,7 @@ class Board:
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
+                "board_instructions": self._instructions(conn, task.board),
             }
 
     def _next_ready(
@@ -1276,6 +1330,7 @@ class Board:
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
+                "board_instructions": self._instructions(conn, task.board),
             }
 
     def post(
@@ -1612,7 +1667,7 @@ class Board:
         pause = self._pause(conn, board)
         return None if pause is None else self._paused_message(board, pause)
 
-    def _renew_held(self, agent: str) -> list[int]:
+    def renew_held(self, agent: str) -> list[int]:
         """Renew every lease ``agent`` holds, on any board.
 
         Only lease_expires moves (not updated_at), so a waiter renewing its own
@@ -1694,7 +1749,7 @@ class Board:
         baseline, _, _ = self._wait_probe(agent, task_id, board, until)
         renew_every = min(WAIT_RENEW_EVERY_S, self.lease_seconds / 3)
         last_renew = start
-        self._renew_held(agent)
+        self.renew_held(agent)
         while True:
             marker, task, paused = self._wait_probe(agent, task_id, board, until)
             satisfied = self._wait_satisfied(
@@ -1715,7 +1770,7 @@ class Board:
             now = self._now()
             elapsed = now - start
             if satisfied or note is not None or elapsed >= timeout:
-                self._renew_held(agent)
+                self.renew_held(agent)
                 result: dict[str, Any] = {
                     "satisfied": satisfied,
                     "waited_s": round(elapsed, 3),
@@ -1729,7 +1784,7 @@ class Board:
                     result["note"] = f"timed out after {round(elapsed, 3)}s"
                 return result
             if now - last_renew >= renew_every:
-                self._renew_held(agent)
+                self.renew_held(agent)
                 last_renew = now
             yield max(
                 min(poll, timeout - elapsed, last_renew + renew_every - now),

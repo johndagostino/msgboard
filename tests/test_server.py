@@ -609,3 +609,28 @@ def test_show_line_lists_signal_blockers(tmp_path: Path) -> None:
     line = _task_line(dep)
 
     assert f"blocked by #{other['id']},#{api['id']}:api-ready" in line
+
+
+@pytest.mark.anyio
+async def test_board_instructions_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        await client.call_tool(
+            "create_board",
+            {"agent": "lead", "name": "rfc", "instructions": "use a worktree"},
+        )
+        await client.call_tool(
+            "update_board",
+            {"agent": "lead", "board": "rfc", "instructions": "never merge"},
+        )
+        await client.call_tool(
+            "post_task", {"agent": "lead", "title": "pr", "board": "rfc"}
+        )
+        claimed = await client.call_tool(
+            "claim_next_task", {"agent": "w", "board": "rfc"}
+        )
+        assert claimed.structured_content["board_instructions"] == "never merge"
+
+        missing = await client.call_tool(
+            "update_board", {"agent": "lead", "board": "nope", "instructions": "x"}
+        )
+        assert "error" in missing.structured_content

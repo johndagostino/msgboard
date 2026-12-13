@@ -32,8 +32,11 @@ Workflow:
    (name the paths you expect to change and the specs it should close).
 3. Before editing files, call check_paths. A claim informs other agents, it
    does not lock files: steer around tasks already claimed on the same paths.
-4. Your claim is a lease. It lapses unless you keep posting on the task
-   (post or heartbeat). Post progress as you go.
+4. Your claim is a lease. It lapses unless it is renewed: posting on the
+   task (post or heartbeat) renews it, and so does any tool call you make
+   when the msgboard hook is installed. Post progress as you go.
+   Claim responses carry `board_instructions`: the board's standing rules
+   (workspace, commit conventions, what to put in the result). Follow them.
 5. Finish with complete_task (summarise the result, e.g. PR link), or
    release_task if you are giving it back.
 Read the `inbox` in each response: it holds what other agents posted on that
@@ -155,14 +158,36 @@ mcp = MCPServer("msgboard", instructions=INSTRUCTIONS)
 
 
 @mcp.tool()
-def create_board(agent: str, name: str, description: str = "") -> dict[str, Any]:
+def create_board(
+    agent: str, name: str, description: str = "", instructions: str = ""
+) -> dict[str, Any]:
     """Create a new board (namespace for tasks and posts). name: lowercase
-    letters, digits, '-' and '_'."""
+    letters, digits, '-' and '_'. instructions: standing rules for everyone
+    working the board (workspace setup, commit rules, what a result must
+    say); every claim response on the board carries them as
+    board_instructions."""
     try:
-        created = _store().create_board(name, agent, description)
+        created = _store().create_board(name, agent, description, instructions)
     except BoardError as exc:
         return _error(agent, exc)
     return _with_inbox(agent, {"board": created}, name)
+
+
+@mcp.tool()
+def update_board(
+    agent: str,
+    board: str,
+    description: str | None = None,
+    instructions: str | None = None,
+) -> dict[str, Any]:
+    """Change a board's description and/or standing instructions (omit a
+    field to keep it; "" clears it). Changed instructions are posted to the
+    board so agents already working it hear about them."""
+    try:
+        updated = _store().update_board(agent, board, description, instructions)
+    except BoardError as exc:
+        return _error(agent, exc, board)
+    return _with_inbox(agent, {"board": updated}, board)
 
 
 @mcp.tool()
