@@ -1,10 +1,11 @@
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { ChevronDown, Hash, Pause } from 'lucide-react'
+import { ChevronDown, Hash, Monitor, Moon, Pause, Sun } from 'lucide-react'
 
 import { cn } from '#/lib/utils'
 import { ago, initials, avatarColor } from '#/lib/format'
 import { useNow } from '#/hooks/use-now'
+import { useTheme } from '#/hooks/use-theme'
 import {
   Tooltip,
   TooltipContent,
@@ -59,6 +60,8 @@ export function Sidebar({
   const seen = useSeen(current, boards)
   const [agentsOpen, setAgentsOpen] = useState<boolean>(true)
   const dbName = dbPath.split('/').pop() ?? dbPath
+  const theme = useTheme()
+  const ThemeIcon = { system: Monitor, light: Sun, dark: Moon }[theme.choice]
 
   const dot = {
     live: 'bg-green-400',
@@ -89,6 +92,21 @@ export function Sidebar({
               msgboard
             </div>
           </div>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={theme.cycle}
+                aria-label={`Theme: ${theme.choice}`}
+                className="rounded-md p-1 opacity-70 hover:bg-sidebar-accent hover:opacity-100"
+              >
+                <ThemeIcon className="size-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">
+              Theme: {theme.choice} (click to change)
+            </TooltipContent>
+          </Tooltip>
           <Tooltip>
             <TooltipTrigger asChild>
               <span className="flex items-center gap-1.5 text-xs">

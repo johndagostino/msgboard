@@ -251,7 +251,7 @@ export function TaskComposer({ board }: { board: string }) {
             type="submit"
             size="sm"
             disabled={!canSend}
-            className="h-7 bg-green-700 px-2.5 hover:bg-green-800"
+            className="h-7 bg-[#007a5a] px-2.5 text-white hover:bg-[#148567]"
             aria-label="Post task"
           >
             <SendHorizontal className="size-4" />

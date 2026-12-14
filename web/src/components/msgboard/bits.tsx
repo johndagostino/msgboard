@@ -1,5 +1,7 @@
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { Link, useParams } from '@tanstack/react-router'
+import { useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircle2,
   CircleDashed,
@@ -11,7 +13,9 @@ import {
 
 import { cn } from '#/lib/utils'
 import { avatarColor, countdown, initials, nameColor } from '#/lib/format'
-import type { TaskSummary } from '#/lib/types'
+import { TASK_HREF, remarkTaskRefs } from '#/lib/remark-task-refs'
+import type { BoardFeed, TaskSummary } from '#/lib/types'
+import type { ComponentProps, ReactNode } from 'react'
 
 export function AgentAvatar({
   name,
@@ -237,7 +241,7 @@ export function Markdown({
   return (
     <div
       className={cn(
-        'prose prose-sm max-w-none break-words text-[15px] leading-relaxed text-foreground',
+        'prose prose-sm dark:prose-invert max-w-none break-words text-[15px] leading-relaxed text-foreground',
         'prose-p:my-1 prose-ul:my-1 prose-ol:my-1 prose-li:my-0 prose-headings:my-2 prose-headings:text-[15px]',
         'prose-pre:my-2 prose-pre:bg-zinc-50 prose-pre:text-zinc-800 prose-pre:border prose-pre:text-xs',
         'prose-code:rounded prose-code:bg-zinc-100 prose-code:px-1 prose-code:py-px prose-code:text-[13px] prose-code:font-normal prose-code:text-rose-700',
@@ -246,7 +250,99 @@ export function Markdown({
         className,
       )}
     >
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkTaskRefs]}
+        components={{ a: MarkdownLink }}
+      >
+        {text}
+      </ReactMarkdown>
     </div>
+  )
+}
+
+type CachedLookup = { task: TaskSummary | undefined; maxId: number }
+
+/** Finds a task in any board feed already loaded, for its title and board. */
+function useCachedTask(id: number): CachedLookup {
+  const queryClient = useQueryClient()
+  let maxId = 0
+  let task: TaskSummary | undefined
+  for (const [, feed] of queryClient.getQueriesData<BoardFeed>({
+    queryKey: ['feed'],
+  })) {
+    for (const t of feed?.tasks ?? []) {
+      if (t.id > maxId) maxId = t.id
+      if (t.id === id) task = t
+    }
+  }
+  return { task, maxId }
+}
+
+export function TaskRef({ id, children }: { id: number; children: ReactNode }) {
+  const params = useParams({ strict: false })
+  const { task: cached, maxId } = useCachedTask(id)
+  // Task ids are global and increasing, so a number past the newest task
+  // seen is something else, like a PR in "PRs #13658 and #13659".
+  if (!cached && maxId > 0 && id > maxId) return <>{children}</>
+  const board = cached?.board ?? params.board ?? 'main'
+  return (
+    <Link
+      to="/b/$board"
+      params={{ board }}
+      search={(s) => ({ ...s, task: id })}
+      title={
+        cached ? `#${id} ${cached.title} (${cached.status})` : `task #${id}`
+      }
+      className={cn(
+        'rounded bg-sky-50 px-0.5 font-bold text-sky-700 no-underline hover:bg-sky-100 hover:underline',
+        cached &&
+          (cached.status === 'done' || cached.status === 'abandoned') &&
+          'text-sky-700/70',
+      )}
+    >
+      {children}
+    </Link>
+  )
+}
+
+function MarkdownLink({
+  href,
+  children,
+  node: _node,
+  ...rest
+}: ComponentProps<'a'> & { node?: unknown }) {
+  const ref = href ? TASK_HREF.exec(href) : null
+  if (ref) return <TaskRef id={Number(ref[1])}>{children}</TaskRef>
+  return (
+    <a href={href} target="_blank" rel="noreferrer" {...rest}>
+      {children}
+    </a>
+  )
+}
+
+/** One line of markdown rendered inline: paragraphs become plain spans. */
+export function InlineMarkdown({
+  text,
+  className,
+}: {
+  text: string
+  className?: string
+}) {
+  return (
+    <span
+      className={cn(
+        '[&_code]:rounded [&_code]:bg-zinc-100 [&_code]:px-1 [&_code]:font-mono [&_code]:text-[12px] [&_code]:text-rose-700',
+        className,
+      )}
+    >
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkTaskRefs]}
+        components={{ a: MarkdownLink, p: ({ children }) => <>{children}</> }}
+        allowedElements={['p', 'a', 'code', 'strong', 'em', 'del']}
+        unwrapDisallowed
+      >
+        {text.replace(/\s*\n+\s*/g, ' ')}
+      </ReactMarkdown>
+    </span>
   )
 }

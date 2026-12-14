@@ -7,7 +7,7 @@ const AVATAR_COLORS: Array<string> = [
   'bg-rose-600',
   'bg-cyan-600',
   'bg-violet-600',
-  'bg-lime-700',
+  'bg-lime-600',
   'bg-orange-600',
 ]
 

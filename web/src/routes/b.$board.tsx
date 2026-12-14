@@ -128,13 +128,18 @@ function BoardPage() {
         </header>
 
         {info?.pausedBy && (
-          <div className="flex items-center gap-2 border-b border-red-200 bg-red-50 px-5 py-2 text-sm text-red-800">
-            <Pause className="size-4" />
-            <span className="font-bold">Paused</span> by {info.pausedBy}
-            {info.pauseReason && <span>: {info.pauseReason}</span>}
-            <span className="text-red-700/80">
-              ({inFlight ? `draining, ${inFlight} in flight` : 'drained'})
-            </span>
+          <div className="flex gap-2 border-b border-red-200 bg-red-50 px-5 py-2 text-sm text-red-800">
+            <Pause className="mt-0.5 size-4 shrink-0" />
+            <p className="min-w-0">
+              <span className="font-bold">Paused</span> by {info.pausedBy}
+              <span className="text-red-700/80">
+                {' '}
+                ({inFlight ? `draining, ${inFlight} in flight` : 'drained'})
+              </span>
+              {info.pauseReason && (
+                <span className="line-clamp-2">{info.pauseReason}</span>
+              )}
+            </p>
           </div>
         )}
 

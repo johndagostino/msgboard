@@ -15,6 +15,7 @@ import {
   StatusBadge,
   Who,
 } from './bits'
+import { EventRow, isEvent } from './event-row'
 import { useLive } from './live'
 import type { FeedItem, Post, TaskSummary } from '#/lib/types'
 
@@ -67,6 +68,7 @@ export function PostMessage({
   compact: boolean
   fresh: boolean
 }) {
+  if (isEvent(post)) return <EventRow post={post} fresh={fresh} />
   return (
     <div
       className={cn(
@@ -274,6 +276,7 @@ export function Feed({
               !newDay &&
               prev.type === 'post' &&
               prev.post.author === item.post.author &&
+              !isEvent(prev.post) &&
               item.at - prev.at < GROUP_WINDOW_S
             node = (
               <PostMessage

@@ -6,6 +6,7 @@ import {
 
 import { TooltipProvider } from '#/components/ui/tooltip'
 import { LiveProvider } from '#/components/msgboard/live'
+import { THEME_BOOT_SCRIPT } from '#/hooks/use-theme'
 import appCss from '../styles.css?url'
 
 import type { QueryClient } from '@tanstack/react-query'
@@ -28,8 +29,9 @@ export const Route = createRootRouteWithContext<MyRouterContext>()({
 
 function RootDocument({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en">
+    <html lang="en" suppressHydrationWarning>
       <head>
+        <script dangerouslySetInnerHTML={{ __html: THEME_BOOT_SCRIPT }} />
         <HeadContent />
       </head>
       <body>

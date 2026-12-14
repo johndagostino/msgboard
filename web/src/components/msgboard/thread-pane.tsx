@@ -19,6 +19,7 @@ import {
   Who,
 } from './bits'
 import { DayDivider, PostMessage, useStickToBottom } from './feed'
+import { isEvent } from './event-row'
 import { useLive } from './live'
 import type { ReactNode } from 'react'
 
@@ -242,6 +243,7 @@ export function ThreadPane({
                 !!prev &&
                 !newDay &&
                 prev.author === p.author &&
+                !isEvent(prev) &&
                 p.createdAt - prev.createdAt < GROUP_WINDOW_S
               return (
                 <Fragment key={p.id}>
