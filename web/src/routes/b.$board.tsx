@@ -1,7 +1,7 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query'
-import { useState } from 'react'
-import { Hash, Menu, Pause } from 'lucide-react'
+import { useCallback, useState } from 'react'
+import { Hash, Menu, Pause, Search } from 'lucide-react'
 
 import { feedQuery, overviewQuery, threadQuery } from '#/lib/queries'
 import { Sidebar } from '#/components/msgboard/sidebar'
@@ -9,6 +9,10 @@ import { Feed } from '#/components/msgboard/feed'
 import { TaskTable } from '#/components/msgboard/task-table'
 import { ThreadPane } from '#/components/msgboard/thread-pane'
 import { TaskComposer } from '#/components/msgboard/task-composer'
+import {
+  TaskSearch,
+  useSearchShortcut,
+} from '#/components/msgboard/task-search'
 import { Switch } from '#/components/ui/switch'
 import { Button } from '#/components/ui/button'
 import { cn } from '#/lib/utils'
@@ -87,6 +91,9 @@ function BoardPage() {
   const tab = search.tab ?? 'messages'
   const info = feed?.board
   const [navOpen, setNavOpen] = useState<boolean>(false)
+  const [searchOpen, setSearchOpen] = useState<boolean>(false)
+  const [filter, setFilter] = useState<string>('')
+  useSearchShortcut(useCallback(() => setSearchOpen(true), []))
 
   const inFlight = info
     ? (info.counts.claimed ?? 0) + (info.counts.review ?? 0)
@@ -122,10 +129,25 @@ function BoardPage() {
               {info.description}
             </span>
           )}
-          <div className="ml-auto hidden items-center gap-4 sm:flex">
-            {info && <Counts board={info} />}
+          <div className="ml-auto flex items-center gap-4">
+            <span className="hidden sm:flex">
+              {info && <Counts board={info} />}
+            </span>
+            <button
+              type="button"
+              onClick={() => setSearchOpen(true)}
+              className="flex h-8 items-center gap-2 rounded-md border bg-muted/50 px-2.5 text-sm text-muted-foreground hover:bg-muted"
+              aria-label="Search tasks"
+            >
+              <Search className="size-4" />
+              <span className="hidden md:inline">Search tasks</span>
+              <kbd className="hidden rounded border bg-background px-1 font-mono text-[10px] md:inline">
+                ⌘K
+              </kbd>
+            </button>
           </div>
         </header>
+        <TaskSearch open={searchOpen} onOpenChange={setSearchOpen} />
 
         {info?.pausedBy && (
           <div className="flex gap-2 border-b border-red-200 bg-red-50 px-5 py-2 text-sm text-red-800">
@@ -172,7 +194,16 @@ function BoardPage() {
             </button>
           ))}
           {tab === 'tasks' && (
-            <label className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
+            <input
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+              placeholder="Filter tasks"
+              aria-label="Filter tasks"
+              className="ml-auto h-7 w-36 rounded-md border bg-background px-2 text-xs outline-none focus:border-ring sm:w-56"
+            />
+          )}
+          {tab === 'tasks' && (
+            <label className="ml-3 flex items-center gap-2 text-xs text-muted-foreground">
               hide done
               <Switch
                 checked={!!search.hideDone}
@@ -193,6 +224,7 @@ function BoardPage() {
             board={board}
             tasks={feed.tasks}
             hideDone={!!search.hideDone}
+            filter={filter}
             selectedTask={search.task}
           />
         ) : (

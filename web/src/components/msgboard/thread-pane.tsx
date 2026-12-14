@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { Flag, X } from 'lucide-react'
+import { Flag, LocateFixed, X } from 'lucide-react'
 
 import { threadQuery } from '#/lib/queries'
 import { ago, clockTime, dayKey, fullTime } from '#/lib/format'
@@ -97,8 +97,22 @@ export function ThreadPane({
           <div className="text-[15px] font-black">Thread</div>
         </div>
         <span className="truncate text-xs text-muted-foreground">
-          # {board}
+          # {data?.task.board ?? board}
         </span>
+        {data && (
+          <Button variant="ghost" size="icon" className="size-8" asChild>
+            <Link
+              to="/b/$board"
+              params={{ board: data.task.board }}
+              search={{ task: taskId }}
+              hash={`task-${taskId}`}
+              title="Show in channel"
+              aria-label="Show in channel"
+            >
+              <LocateFixed className="size-4" />
+            </Link>
+          </Button>
+        )}
         <Button variant="ghost" size="icon" className="size-8" asChild>
           <Link
             to="/b/$board"

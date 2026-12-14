@@ -389,3 +389,46 @@ export function taskFingerprints(): Map<
   }
   return prints
 }
+
+const SEARCH_STATUS_RANK =
+  "CASE status WHEN 'claimed' THEN 0 WHEN 'review' THEN 1 WHEN 'open' THEN 2 " +
+  "WHEN 'done' THEN 3 ELSE 4 END"
+
+function likeTerm(term: string): string {
+  return `%${term.toLowerCase().replace(/[\\%_]/g, (c) => `\\${c}`)}%`
+}
+
+/**
+ * Tasks on every board matching all words of `query` in their title, key,
+ * body, paths or result. A bare number (`63` or `#63`) puts that task first.
+ * Live work ranks above finished work.
+ */
+export function searchTasks(query: string, limit = 25): Array<TaskSummary> {
+  const q = query.trim()
+  const idMatch = /^#?(\d+)$/.exec(q)
+  const terms = idMatch ? [] : q.split(/\s+/).filter(Boolean)
+  const haystack =
+    "LOWER(title || ' ' || COALESCE(key, '') || ' ' || body || ' ' || paths || ' ' || COALESCE(result, ''))"
+  const where = terms.map(() => `${haystack} LIKE ? ESCAPE '\\'`)
+  const params: Array<string | number> = terms.map(likeTerm)
+  let order = `${SEARCH_STATUS_RANK}, updated_at DESC`
+  if (idMatch) {
+    where.push('(id = ? OR CAST(id AS TEXT) LIKE ?)')
+    params.push(Number(idMatch[1]), `${idMatch[1]}%`)
+    order = `id != ${Number(idMatch[1])}, ${order}`
+  }
+  const rows = all(
+    `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ` +
+      `ORDER BY ${order} LIMIT ?`,
+    ...params,
+    limit,
+  )
+  if (!rows.length) return []
+  const g = loadGraph()
+  const ids = rows.map((r) => Number(r.id))
+  const stats = replyStats(
+    `AND task_id IN (${ids.map(() => '?').join(',')})`,
+    ...ids,
+  )
+  return rows.map((r) => toTask(r, g, stats))
+}

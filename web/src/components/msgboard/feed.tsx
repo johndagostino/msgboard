@@ -1,5 +1,5 @@
-import { Fragment, useLayoutEffect, useRef } from 'react'
-import { Link } from '@tanstack/react-router'
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { Link, useLocation, useNavigate } from '@tanstack/react-router'
 import { CornerDownRight, Flag } from 'lucide-react'
 
 import { cn } from '#/lib/utils'
@@ -34,7 +34,7 @@ export function useStickToBottom(dep: unknown) {
     if (!el) return
     pinned.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80
   }
-  return { ref, onScroll }
+  return { ref, onScroll, pinned }
 }
 
 export function DayDivider({ at, now }: { at: number; now: number }) {
@@ -110,18 +110,22 @@ function TaskMessage({
   task,
   now,
   selected,
+  flash,
 }: {
   board: string
   task: TaskSummary
   now: number
   selected: boolean
+  flash: boolean
 }) {
   const faded = task.status === 'done' || task.status === 'abandoned'
   return (
     <div
+      id={`task-${task.id}`}
       className={cn(
-        'group flex gap-2 px-5 pt-2 pb-1.5 hover:bg-zinc-50',
+        'group flex scroll-my-6 gap-2 px-5 pt-2 pb-1.5 hover:bg-zinc-50',
         selected && 'bg-amber-50/70 hover:bg-amber-50',
+        flash && 'flash-in',
       )}
     >
       <AgentAvatar name={task.createdBy} />
@@ -227,6 +231,34 @@ function ThreadSummary({
   )
 }
 
+/**
+ * Handles `#task-N` in the URL: scrolls the feed to that task's message and
+ * flashes it, then drops the hash so jumping to the same task again works.
+ */
+function useJumpToTask(
+  items: Array<FeedItem>,
+  pinned: React.RefObject<boolean>,
+): number | null {
+  const hash = useLocation({ select: (l) => l.hash })
+  const navigate = useNavigate()
+  const [flashId, setFlashId] = useState<number | null>(null)
+  const id = /^task-(\d+)$/.exec(hash)?.[1]
+  const present =
+    !!id && items.some((i) => i.type === 'task' && i.task.id === Number(id))
+
+  useEffect(() => {
+    if (!id || !present) return
+    const el = document.getElementById(`task-${id}`)
+    if (!el) return
+    pinned.current = false
+    el.scrollIntoView({ block: 'center' })
+    setFlashId(Number(id))
+    void navigate({ to: '.', search: (s) => s, hash: '', replace: true })
+  }, [id, present, navigate, pinned])
+
+  return flashId
+}
+
 export function Feed({
   board,
   items,
@@ -241,7 +273,8 @@ export function Feed({
   const lastKey = items.length
     ? `${items.length}:${items[items.length - 1].at}`
     : 'empty'
-  const { ref, onScroll } = useStickToBottom(lastKey)
+  const { ref, onScroll, pinned } = useStickToBottom(lastKey)
+  const flashId = useJumpToTask(items, pinned)
 
   return (
     <div ref={ref} onScroll={onScroll} className="flex-1 overflow-y-auto">
@@ -269,6 +302,7 @@ export function Feed({
                 task={item.task}
                 now={now}
                 selected={selectedTask === item.task.id}
+                flash={flashId === item.task.id}
               />
             )
           } else {

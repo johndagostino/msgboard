@@ -18,15 +18,35 @@ function sortKey(t: TaskSummary): [number, number, number] {
   return [ORDER[t.status] ?? 9, isBlocked(t) ? 1 : 0, t.id]
 }
 
+/** Every word must appear in the task's number, key, title, agents or paths. */
+export function matchesFilter(t: TaskSummary, filter: string): boolean {
+  const words = filter.toLowerCase().split(/\s+/).filter(Boolean)
+  if (!words.length) return true
+  const text = [
+    `#${t.id}`,
+    t.key ?? '',
+    t.title,
+    t.claimedBy ?? '',
+    t.reviewer ?? '',
+    t.createdBy,
+    ...t.paths,
+  ]
+    .join(' ')
+    .toLowerCase()
+  return words.every((w) => text.includes(w))
+}
+
 export function TaskTable({
   board,
   tasks,
   hideDone,
   selectedTask,
+  filter,
 }: {
   board: string
   tasks: Array<TaskSummary>
   hideDone: boolean
+  filter: string
   selectedTask: number | undefined
 }) {
   const now = useNow()
@@ -34,6 +54,7 @@ export function TaskTable({
     .filter(
       (t) => !(hideDone && (t.status === 'done' || t.status === 'abandoned')),
     )
+    .filter((t) => matchesFilter(t, filter))
     .sort((a, b) => {
       const ka = sortKey(a)
       const kb = sortKey(b)

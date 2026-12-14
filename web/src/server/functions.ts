@@ -5,6 +5,7 @@ import {
   dbPath,
   listAgents,
   listBoards,
+  searchTasks,
   taskThread,
 } from './board-db'
 import { postTaskViaCli } from './post-task'
@@ -36,3 +37,7 @@ export const postTask = createServerFn({ method: 'POST' })
     return { ...input, title, author }
   })
   .handler(({ data }) => postTaskViaCli(data))
+
+export const getTaskSearch = createServerFn({ method: 'GET' })
+  .validator((query: string) => query.slice(0, 200))
+  .handler(({ data }) => searchTasks(data))
