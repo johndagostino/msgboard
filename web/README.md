@@ -13,6 +13,8 @@ pnpm install
 pnpm dev                                  # http://localhost:3000
 MSGBOARD_DB=/abs/path/msgboard.db pnpm dev
 pnpm build && pnpm preview                # production build, same /ws socket
+pnpm test                                 # vitest (needs uv: fixtures use the Python Board)
+pnpm lint && pnpm type-check
 ```
 
 `MSGBOARD_DB` defaults to `../msgboard.db` (the repo root).

@@ -20,7 +20,7 @@ import { AgentAvatar, AuthorName, InlineMarkdown, Markdown } from './bits'
 import type { LucideIcon } from 'lucide-react'
 import type { Post } from '#/lib/types'
 
-type EventView = {
+export type EventView = {
   icon: LucideIcon
   tone: string
   /** Who the event is about; null for board-generated notices. */
@@ -55,7 +55,7 @@ function actorOf(post: Post): string | null {
   return post.author === 'board' ? null : post.author
 }
 
-function describe(post: Post): EventView {
+export function describeEvent(post: Post): EventView {
   const body = post.body.trim()
   switch (post.kind) {
     case 'claim':
@@ -165,7 +165,7 @@ function describe(post: Post): EventView {
 }
 
 export function EventRow({ post, fresh }: { post: Post; fresh: boolean }) {
-  const view = describe(post)
+  const view = describeEvent(post)
   const [open, setOpen] = useState<boolean>(false)
   const Icon = view.icon
   const long =

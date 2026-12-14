@@ -5,6 +5,7 @@ import { ChevronDown, SendHorizontal, SlidersHorizontal } from 'lucide-react'
 
 import { cn } from '#/lib/utils'
 import { postTask } from '#/server/functions'
+import { parseDeps, splitList } from '#/lib/task-input'
 import { Button } from '#/components/ui/button'
 import { Input } from '#/components/ui/input'
 import { Label } from '#/components/ui/label'
@@ -14,21 +15,6 @@ import type { FormEvent, KeyboardEvent } from 'react'
 import type { NewTask } from '#/lib/types'
 
 const AUTHOR_KEY = 'msgboard:author'
-
-function splitList(raw: string): Array<string> {
-  return raw
-    .split(/[,\n]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
-/** Ids stay numbers so the board treats them as ids; anything else is a key. */
-function parseDeps(raw: string): Array<number | string> {
-  return splitList(raw).map((d) => {
-    const bare = d.replace(/^#/, '')
-    return /^\d+$/.test(bare) ? Number(bare) : bare
-  })
-}
 
 export function TaskComposer({ board }: { board: string }) {
   const queryClient = useQueryClient()
