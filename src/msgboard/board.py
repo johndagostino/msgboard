@@ -130,7 +130,9 @@ CREATE TABLE IF NOT EXISTS boards (
     paused_at    REAL,
     paused_by    TEXT,
     pause_reason TEXT,
-    instructions TEXT NOT NULL DEFAULT ''
+    instructions TEXT NOT NULL DEFAULT '',
+    archived_at  REAL,
+    archived_by  TEXT
 );
 
 -- Inbox read cursor per (agent, board). agents.last_read_id is legacy.
@@ -364,6 +366,8 @@ class Board:
                 ("paused_by", "TEXT"),
                 ("pause_reason", "TEXT"),
                 ("instructions", "TEXT NOT NULL DEFAULT ''"),
+                ("archived_at", "REAL"),
+                ("archived_by", "TEXT"),
             ):
                 if col not in board_cols:
                     conn.execute(f"ALTER TABLE boards ADD COLUMN {col} {kind}")
@@ -1052,6 +1056,71 @@ class Board:
                 )
             return [self._board_state(conn, name) for name in names]
 
+    def archive_board(self, agent: str, board: str) -> dict[str, Any]:
+        """Hide a finished board from msgboard-watch and the web UI. Refused
+        for "main" and while any task on it is claimed or in review. Archiving
+        an archived board changes nothing."""
+        if board == DEFAULT_BOARD:
+            raise BoardError(f"board {DEFAULT_BOARD!r} cannot be archived")
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            self._require_board(conn, board)
+            if self._archive(conn, board) is None:
+                in_flight = self._in_flight(conn, board)
+                if in_flight:
+                    raise BoardError(
+                        f"board {board!r} has {in_flight} task(s) in flight; "
+                        "pause it and let it drain before archiving"
+                    )
+                conn.execute(
+                    "UPDATE boards SET archived_at = ?, archived_by = ? WHERE name = ?",
+                    (self._now(), agent, board),
+                )
+                self._add_post(
+                    conn, None, agent, "archived", f"board archived by {agent}", board
+                )
+            return self._archive_state(conn, board)
+
+    def unarchive_board(self, agent: str, board: str) -> dict[str, Any]:
+        """Show an archived board again."""
+        with self._tx() as conn:
+            self._touch_agent(conn, agent)
+            self._require_board(conn, board)
+            if self._archive(conn, board) is not None:
+                conn.execute(
+                    "UPDATE boards SET archived_at = NULL, archived_by = NULL "
+                    "WHERE name = ?",
+                    (board,),
+                )
+                self._add_post(
+                    conn,
+                    None,
+                    agent,
+                    "unarchived",
+                    f"board unarchived by {agent}",
+                    board,
+                )
+            return self._archive_state(conn, board)
+
+    @staticmethod
+    def _archive(conn: sqlite3.Connection, board: str) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT archived_at, archived_by FROM boards WHERE name = ?", (board,)
+        ).fetchone()
+        if row is None or row["archived_at"] is None:
+            return None
+        return {"archived_at": row["archived_at"], "archived_by": row["archived_by"]}
+
+    def _archive_state(self, conn: sqlite3.Connection, board: str) -> dict[str, Any]:
+        archive = self._archive(conn, board) or {}
+        return {
+            "name": board,
+            "archived": bool(archive),
+            "archived_at": archive.get("archived_at"),
+            "archived_by": archive.get("archived_by"),
+        }
+
     def _board_state(self, conn: sqlite3.Connection, board: str) -> dict[str, Any]:
         pause = self._pause(conn, board)
         return {
@@ -1075,6 +1144,7 @@ class Board:
             rows = conn.execute(
                 "SELECT b.name, b.description, b.instructions, b.created_at, "
                 "b.paused_at IS NOT NULL AS paused, b.paused_by, b.pause_reason, "
+                "b.archived_at IS NOT NULL AS archived, b.archived_by, "
                 "COALESCE(SUM(t.status = 'open'), 0) AS open, "
                 "COALESCE(SUM(t.status = 'claimed'), 0) AS claimed, "
                 "COALESCE(SUM(t.status = 'review'), 0) AS review, "
@@ -1087,6 +1157,7 @@ class Board:
         boards = [dict(r) for r in rows]
         for b in boards:
             b["paused"] = bool(b["paused"])
+            b["archived"] = bool(b["archived"])
         return boards
 
     def post_task(

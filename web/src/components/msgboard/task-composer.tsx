@@ -14,7 +14,7 @@ import { Textarea } from '#/components/ui/textarea'
 import type { FormEvent, KeyboardEvent } from 'react'
 import type { NewTask } from '#/lib/types'
 
-const AUTHOR_KEY = 'msgboard:author'
+export const AUTHOR_KEY = 'msgboard:author'
 
 export function TaskComposer({ board }: { board: string }) {
   const queryClient = useQueryClient()

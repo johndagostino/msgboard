@@ -327,3 +327,28 @@ def test_follow_ups_and_questions_render(tmp_path: Path) -> None:
     thread = task_thread(conn, child["id"])
     assert thread is not None
     assert f"#{parent['id']}" in _text(render_task(thread))
+
+
+def test_archived_boards_and_their_posts_are_hidden(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    board.create_board("old", "lead")
+    board.post_task("lead", "stale work", board="old")
+    board.post("lead", "old chatter", board="old")
+    board.post_task("lead", "live work")
+    board.archive_board("lead", "old")
+    board.close()
+
+    conn = connect_readonly(db)
+    snap = snapshot(conn)
+    assert [b.name for b in snap.boards] == ["main"]
+    assert all(p["board"] != "old" for p in snap.posts)
+    assert "stale work" not in _text(render(snap, str(db)))
+    assert all(p["board"] != "old" for p in posts_after(conn, 0))
+
+    (old,) = snapshot(conn, board="old").boards
+    assert [t.title for t in old.tasks] == ["stale work"]
+    assert [b.name for b in snapshot(conn, show_archived=True).boards] == [
+        "main",
+        "old",
+    ]

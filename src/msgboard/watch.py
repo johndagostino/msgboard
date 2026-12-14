@@ -154,7 +154,10 @@ def snapshot(
     post_limit: int = 15,
     hide_done: bool = False,
     now: float | None = None,
+    show_archived: bool = False,
 ) -> Snapshot:
+    """Boards, recent posts and agents. Archived boards and their posts are
+    left out unless ``show_archived`` or ``board`` names one."""
     now = time.time() if now is None else now
     tables = _tables(conn)
     task_cols = _columns(conn, "tasks")
@@ -163,6 +166,7 @@ def snapshot(
 
     descriptions: dict[str, str] = {}
     pauses: dict[str, tuple[str, str]] = {}
+    archived: set[str] = set() if show_archived else archived_boards(conn)
     if "boards" in tables:
         has_pause = "paused_at" in _columns(conn, "boards")
         for r in conn.execute("SELECT * FROM boards ORDER BY name"):
@@ -231,6 +235,7 @@ def snapshot(
     if board is not None:
         names = [n for n in names if n == board]
     else:
+        names = [n for n in names if n not in archived] or ["main"]
         busy = {t.board for t in tasks}
         names = [n for n in names if n in busy] or names
     boards = [
@@ -255,6 +260,9 @@ def snapshot(
     params: tuple[Any, ...] = ()
     if board is not None and "board" in post_cols:
         where, params = "WHERE board = ? ", (board,)
+    elif archived and "board" in post_cols:
+        where = f"WHERE board NOT IN ({','.join('?' * len(archived))}) "
+        params = tuple(sorted(archived))
     posts = [
         dict(r)
         for r in conn.execute(
@@ -280,6 +288,13 @@ def snapshot(
         for r in conn.execute("SELECT * FROM agents ORDER BY last_seen_at DESC")
     ]
     return Snapshot(taken_at=now, boards=boards, posts=posts, agents=agents)
+
+
+def archived_boards(conn: sqlite3.Connection) -> set[str]:
+    if "archived_at" not in _columns(conn, "boards"):
+        return set()
+    rows = conn.execute("SELECT name FROM boards WHERE archived_at IS NOT NULL")
+    return {r["name"] for r in rows}
 
 
 def _json_list(raw: str | None) -> list[str]:
@@ -442,16 +457,25 @@ def posts_after(
     board: str | None = None,
     task_id: int | None = None,
     limit: int | None = None,
+    show_archived: bool = False,
 ) -> list[dict[str, Any]]:
     """Posts newer than ``after_id``, oldest first, with their task's title.
 
-    With ``limit``, only the newest ``limit`` of them.
+    With ``limit``, only the newest ``limit`` of them. Posts on archived
+    boards are left out unless ``show_archived``, ``board`` or ``task_id``
+    asks for them.
     """
     clauses = ["p.id > ?"]
     params: list[Any] = [after_id]
-    if board is not None and "board" in _columns(conn, "posts"):
+    has_board = "board" in _columns(conn, "posts")
+    if board is not None and has_board:
         clauses.append("p.board = ?")
         params.append(board)
+    elif has_board and task_id is None and not show_archived:
+        hidden = sorted(archived_boards(conn))
+        if hidden:
+            clauses.append(f"p.board NOT IN ({','.join('?' * len(hidden))})")
+            params.extend(hidden)
     if task_id is not None:
         clauses.append("p.task_id = ?")
         params.append(task_id)
@@ -575,6 +599,7 @@ def follow(
     backlog: int = 15,
     interval: float = 1.0,
     max_polls: int | None = None,
+    show_archived: bool = False,
 ) -> None:
     """Print posts in full as they arrive, like ``tail -f``.
 
@@ -586,7 +611,7 @@ def follow(
     polls = 0
     while True:
         try:
-            posts = posts_after(conn, last_id, board, task_id, limit)
+            posts = posts_after(conn, last_id, board, task_id, limit, show_archived)
         except sqlite3.OperationalError:
             posts = []
         for p in posts:
@@ -630,6 +655,9 @@ def main() -> None:
     parser.add_argument("--posts", type=int, default=15, help="recent posts shown")
     parser.add_argument("--hide-done", action="store_true")
     parser.add_argument(
+        "--archived", action="store_true", help="include archived boards"
+    )
+    parser.add_argument(
         "--task", type=int, help="show one task and its whole comment thread"
     )
     parser.add_argument(
@@ -650,7 +678,15 @@ def main() -> None:
         raise SystemExit(f"no task #{args.task}")
     if args.follow:
         try:
-            follow(conn, console, args.board, args.task, args.posts, args.interval)
+            follow(
+                conn,
+                console,
+                args.board,
+                args.task,
+                args.posts,
+                args.interval,
+                show_archived=args.archived,
+            )
         except KeyboardInterrupt:
             pass
         return
@@ -671,7 +707,13 @@ def main() -> None:
                     ),
                     render_task(thread, console, height),
                 )
-            snap = snapshot(conn, args.board, args.posts, args.hide_done)
+            snap = snapshot(
+                conn,
+                args.board,
+                args.posts,
+                args.hide_done,
+                show_archived=args.archived,
+            )
         except sqlite3.OperationalError as exc:
             return Text(f"waiting for database: {exc}", style="yellow")
         return render(snap, args.db)

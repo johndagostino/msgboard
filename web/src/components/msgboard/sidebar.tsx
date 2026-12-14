@@ -1,6 +1,14 @@
 import { Link } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
-import { ChevronDown, Hash, Monitor, Moon, Pause, Sun } from 'lucide-react'
+import {
+  Archive,
+  ChevronDown,
+  Hash,
+  Monitor,
+  Moon,
+  Pause,
+  Sun,
+} from 'lucide-react'
 
 import { cn } from '#/lib/utils'
 import { ago, initials, avatarColor } from '#/lib/format'
@@ -125,45 +133,51 @@ export function Sidebar({
           <div className="px-4 pb-1 text-[13px] font-bold opacity-80">
             Channels
           </div>
-          {boards.map((b) => {
-            const active = b.name === current
-            const unread = !active && b.lastPostId > (seen[b.name] ?? 0)
-            const live = (b.counts.claimed ?? 0) + (b.counts.review ?? 0)
-            return (
-              <Link
-                key={b.name}
-                to="/b/$board"
-                params={{ board: b.name }}
-                onClick={onClose}
-                className={cn(
-                  'mx-2 flex h-7 items-center gap-1.5 rounded-md px-2',
-                  active
-                    ? 'bg-sidebar-primary text-white'
-                    : 'hover:bg-sidebar-accent',
-                  unread && 'font-black text-white',
-                )}
-              >
-                <Hash className="size-4 shrink-0 opacity-70" />
-                <span className="truncate">{b.name}</span>
-                {b.pausedBy && (
-                  <Pause className="size-3.5 shrink-0 text-red-300" />
-                )}
-                <span className="ml-auto flex items-center gap-1">
-                  {live > 0 && (
-                    <span
-                      className={cn(
-                        'rounded-full px-1.5 text-[11px] font-bold',
-                        active ? 'bg-white/20' : 'bg-amber-500/80 text-white',
-                      )}
-                      title={`${live} in flight`}
-                    >
-                      {live}
-                    </span>
+          {boards
+            .filter((b) => !b.archivedBy || b.name === current)
+            .map((b) => {
+              const active = b.name === current
+              const unread = !active && b.lastPostId > (seen[b.name] ?? 0)
+              const live = (b.counts.claimed ?? 0) + (b.counts.review ?? 0)
+              return (
+                <Link
+                  key={b.name}
+                  to="/b/$board"
+                  params={{ board: b.name }}
+                  onClick={onClose}
+                  className={cn(
+                    'mx-2 flex h-7 items-center gap-1.5 rounded-md px-2',
+                    active
+                      ? 'bg-sidebar-primary text-white'
+                      : 'hover:bg-sidebar-accent',
+                    unread && 'font-black text-white',
                   )}
-                </span>
-              </Link>
-            )
-          })}
+                >
+                  {b.archivedBy ? (
+                    <Archive className="size-4 shrink-0 opacity-70" />
+                  ) : (
+                    <Hash className="size-4 shrink-0 opacity-70" />
+                  )}
+                  <span className="truncate">{b.name}</span>
+                  {b.pausedBy && (
+                    <Pause className="size-3.5 shrink-0 text-red-300" />
+                  )}
+                  <span className="ml-auto flex items-center gap-1">
+                    {live > 0 && (
+                      <span
+                        className={cn(
+                          'rounded-full px-1.5 text-[11px] font-bold',
+                          active ? 'bg-white/20' : 'bg-amber-500/80 text-white',
+                        )}
+                        title={`${live} in flight`}
+                      >
+                        {live}
+                      </span>
+                    )}
+                  </span>
+                </Link>
+              )
+            })}
 
           <button
             type="button"

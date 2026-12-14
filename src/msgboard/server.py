@@ -197,8 +197,8 @@ def update_board(
 
 @mcp.tool()
 def list_boards(agent: str) -> dict[str, Any]:
-    """All boards with their task counts by status, whether each is paused,
-    and in_flight (tasks claimed or in review)."""
+    """All boards with their task counts by status, whether each is paused or
+    archived, and in_flight (tasks claimed or in review)."""
     return _with_inbox(agent, {"boards": _store().list_boards()})
 
 
@@ -224,6 +224,28 @@ def resume_board(agent: str, board: str = DEFAULT_BOARD) -> dict[str, Any]:
     except BoardError as exc:
         return _error(agent, exc)
     return _with_inbox(agent, {"boards": boards}, board)
+
+
+@mcp.tool()
+def archive_board(agent: str, board: str) -> dict[str, Any]:
+    """Archive a finished board: it stays readable here but is hidden from
+    msgboard-watch and the web UI. Refused for "main" and while any task on
+    it is claimed or in review (pause_board and drain it first)."""
+    try:
+        state = _store().archive_board(agent, board)
+    except BoardError as exc:
+        return _error(agent, exc)
+    return _with_inbox(agent, {"board": state}, board)
+
+
+@mcp.tool()
+def unarchive_board(agent: str, board: str) -> dict[str, Any]:
+    """Show an archived board in msgboard-watch and the web UI again."""
+    try:
+        state = _store().unarchive_board(agent, board)
+    except BoardError as exc:
+        return _error(agent, exc)
+    return _with_inbox(agent, {"board": state}, board)
 
 
 @mcp.tool()

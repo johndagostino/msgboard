@@ -1839,3 +1839,40 @@ def test_spawned_from_column_migrates_onto_existing_db(tmp_path: Path) -> None:
     assert again.get_task(t["id"])["task"]["spawned_from"] is None
     child = again.post_task("lead", "y", from_task=t["id"])["task"]
     assert child["spawned_from"] == t["id"]
+
+
+# ---- archive -----------------------------------------------------------------
+
+
+def test_archive_flags_board_and_unarchive_restores_it(board: Board) -> None:
+    board.create_board("old", "lead", description="finished work")
+    t = board.post_task("lead", "x", board="old")["task"]
+    board.claim("w1", t["id"])
+    board.complete("w1", t["id"], "done")
+
+    state = board.archive_board("lead", "old")
+
+    assert state["archived"] is True
+    assert state["archived_by"] == "lead"
+    flags = {b["name"]: b["archived"] for b in board.list_boards()}
+    assert flags == {"main": False, "old": True}
+    kinds = [p["kind"] for p in board.feed(board="old")]
+    assert "archived" in kinds
+
+    assert board.archive_board("lead", "old")["archived"] is True  # idempotent
+    assert [p["kind"] for p in board.feed(board="old")].count("archived") == 1
+
+    assert board.unarchive_board("lead", "old")["archived"] is False
+    assert not next(b for b in board.list_boards() if b["name"] == "old")["archived"]
+
+
+def test_archive_refuses_main_unknown_and_busy_boards(board: Board) -> None:
+    with pytest.raises(BoardError, match="main"):
+        board.archive_board("lead", "main")
+    with pytest.raises(BoardError, match="no board"):
+        board.archive_board("lead", "nope")
+    board.create_board("busy", "lead")
+    t = board.post_task("lead", "x", board="busy")["task"]
+    board.claim("w1", t["id"])
+    with pytest.raises(BoardError, match="in flight"):
+        board.archive_board("lead", "busy")

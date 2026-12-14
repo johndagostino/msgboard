@@ -6,6 +6,8 @@ export type BoardSummary = {
   instructions: string
   pausedBy: string | null
   pauseReason: string
+  /** Who archived the board; null while it is not archived. */
+  archivedBy: string | null
   counts: Partial<Record<TaskStatus | 'blocked', number>>
   lastPostId: number
   lastActivityAt: number | null
@@ -104,3 +106,11 @@ export type NewTask = {
 
 export type PostTaskResult =
   { ok: true; id: number; board: string } | { ok: false; error: string }
+
+export type BoardArchiveChange = {
+  board: string
+  archived: boolean
+  author: string
+}
+
+export type BoardArchiveResult = { ok: true } | { ok: false; error: string }

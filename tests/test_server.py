@@ -668,3 +668,25 @@ async def test_follow_ups_and_post_kinds_over_mcp() -> None:
             },
         )
         assert len(done.structured_content["task"]["follow_ups"]) == 2
+
+
+@pytest.mark.anyio
+async def test_archive_and_unarchive_board_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+
+        async def call(tool: str, **args: object) -> dict:  # type: ignore[type-arg]
+            res = await client.call_tool(tool, args)
+            assert res.structured_content is not None
+            return res.structured_content
+
+        await call("create_board", agent="lead", name="old")
+        archived = await call("archive_board", agent="lead", board="old")
+        assert archived["board"]["archived"] is True
+        boards = (await call("list_boards", agent="lead"))["boards"]
+        assert {b["name"]: b["archived"] for b in boards}["old"] is True
+
+        refused = await call("archive_board", agent="lead", board="main")
+        assert "cannot be archived" in refused["error"]
+
+        back = await call("unarchive_board", agent="lead", board="old")
+        assert back["board"]["archived"] is False

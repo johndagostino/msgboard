@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 
-import { postTaskViaCli } from './post-task'
-import { taskThread } from './board-db'
+import { postTaskViaCli, setArchivedViaCli } from './post-task'
+import { listBoards, taskThread } from './board-db'
 import { REPO, buildBoard } from '#/test/board-fixture'
 
 let db: string
@@ -62,6 +62,37 @@ describe('postTaskViaCli', () => {
     expect(missing).toMatchObject({
       ok: false,
       error: expect.stringContaining('nope'),
+    })
+  })
+})
+
+describe('setArchivedViaCli', () => {
+  it('archives and unarchives a board as the given author', async () => {
+    const archived = await setArchivedViaCli({
+      board: 'web',
+      archived: true,
+      author: 'ui-user',
+    })
+    expect(archived).toEqual({ ok: true })
+    expect(listBoards().find((b) => b.name === 'web')?.archivedBy).toBe(
+      'ui-user',
+    )
+
+    expect(
+      await setArchivedViaCli({ board: 'web', archived: false, author: 'x' }),
+    ).toEqual({ ok: true })
+    expect(listBoards().find((b) => b.name === 'web')?.archivedBy).toBeNull()
+  })
+
+  it('returns the refusal for main', async () => {
+    const result = await setArchivedViaCli({
+      board: 'main',
+      archived: true,
+      author: 'human',
+    })
+    expect(result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining('cannot be archived'),
     })
   })
 })

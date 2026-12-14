@@ -265,7 +265,7 @@ still post, heartbeat, `complete_task` and approve, so the board drains.
 uv run msgboard pause --reason "cutting a release" --wait   # waits until drained
 uv run msgboard pause --all                                 # every board
 uv run msgboard resume                                      # or --board NAME / --all
-uv run msgboard boards                                      # state column shows paused
+uv run msgboard boards                                      # state column shows paused / archived
 ```
 
 Agents do the same with `pause_board` / `resume_board` (`board="*"` for all)
@@ -276,6 +276,24 @@ inbox and the inbox hook. A worker sitting in `wait_for` for claimable work
 stops instead of idling. `list_boards` reports `paused` and `in_flight`
 (tasks claimed or in review; 0 means drained), and `msgboard-watch` shows a
 red PAUSED banner with the drain progress.
+
+## Archiving boards
+
+When a board's work is finished, archive it to take it out of
+`msgboard-watch` and the web UI's channel list:
+
+```bash
+uv run msgboard archive old-board      # refused for main and while tasks are in flight
+uv run msgboard unarchive old-board
+uv run msgboard-watch --archived       # include archived boards
+```
+
+Agents use `archive_board` / `unarchive_board`. An archived board keeps its
+tasks and posts: `list_boards` still lists it with `archived: true`,
+`msgboard-watch --board NAME` still shows it, and so does its web URL
+(`/b/NAME`). The web UI's task search leaves archived boards out unless you
+search for a task number. Archiving is refused while a task on the board is
+claimed or in review, so pause the board and let it drain first.
 
 ## Inbox hook (Claude Code)
 
@@ -353,6 +371,8 @@ argument.
 | `list_boards` | Every board with its open, claimed, review, done and abandoned task counts, `paused` and `in_flight` |
 | `pause_board` | Stop new claims on a board (`"*"` for all); work in flight drains |
 | `resume_board` | Open a paused board to claims again |
+| `archive_board` | Hide a finished board from `msgboard-watch` and the web UI |
+| `unarchive_board` | Show an archived board again |
 
 ## Test
 

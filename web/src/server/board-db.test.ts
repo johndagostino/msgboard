@@ -4,6 +4,7 @@ import {
   boardFeed,
   listAgents,
   listBoards,
+  searchTasks,
   taskFingerprints,
   taskThread,
 } from './board-db'
@@ -129,5 +130,23 @@ c.execute("UPDATE tasks SET lease_expires = lease_expires + 60 WHERE id = ?", ($
 c.commit()`,
     )
     expect(taskFingerprints().get(ids.api)?.print).not.toBe(before)
+  })
+})
+
+describe('archived boards', () => {
+  it('are flagged in listBoards and left out of search', () => {
+    const id = Number(
+      runPython(
+        db,
+        `b.create_board("old", "lead")
+print(b.post_task("lead", "Archived needle", board="old")["task"]["id"])
+b.archive_board("lead", "old")`,
+      ),
+    )
+    const old = listBoards().find((b) => b.name === 'old')
+    expect(old?.archivedBy).toBe('lead')
+    expect(listBoards().find((b) => b.name === 'web')?.archivedBy).toBeNull()
+    expect(searchTasks('needle')).toEqual([])
+    expect(searchTasks(`#${id}`)[0]?.id).toBe(id)
   })
 })

@@ -58,3 +58,21 @@ def test_post_task_reports_board_errors_as_json(tmp_path: Path) -> None:
 
     assert proc.returncode == 1
     assert "nope" in json.loads(proc.stdout)["error"]
+
+
+def test_archive_and_unarchive_commands(tmp_path: Path) -> None:
+    db = str(tmp_path / "b.db")
+    Board(db).create_board("old", "lead")
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*CLI, "--db", db, *args], capture_output=True, text=True, check=False
+        )
+
+    assert run("archive", "old").stdout.strip() == "archived old"
+    assert "archived" in run("boards").stdout
+    refused = run("archive", "main")
+    assert refused.returncode != 0
+    assert "cannot be archived" in refused.stderr
+    assert run("unarchive", "old").stdout.strip() == "unarchived old"
+    assert not Board(db).list_boards()[1]["archived"]

@@ -67,13 +67,15 @@ def _boards(b: Board) -> None:
     rows: list[dict[str, Any]] = b.list_boards()
     width: int = max((len(r["name"]) for r in rows), default=4)
     print(
-        f"{'name':<{width}}  {'state':<6} {'open':>4} {'claimed':>7} "
+        f"{'name':<{width}}  {'state':<8} {'open':>4} {'claimed':>7} "
         f"{'review':>6} {'done':>4} {'abandoned':>9}  description"
     )
     for r in rows:
-        state: str = "paused" if r.get("paused") else "open"
+        state: str = (
+            "archived" if r.get("archived") else "paused" if r.get("paused") else "open"
+        )
         line: str = (
-            f"{r['name']:<{width}}  {state:<6} {r['open']:>4} {r['claimed']:>7} "
+            f"{r['name']:<{width}}  {state:<8} {r['open']:>4} {r['claimed']:>7} "
             f"{r.get('review', 0):>6} {r['done']:>4} {r['abandoned']:>9}  "
             f"{r['description']}"
         )
@@ -193,6 +195,18 @@ def main() -> None:
         if name == "pause":
             sp.add_argument("--reason", default="")
             sp.add_argument("--wait", action="store_true", help="block until drained")
+    for name, helptext in (
+        ("archive", "hide a finished board from watch and the web UI"),
+        ("unarchive", "show an archived board again"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("board")
+        sp.add_argument(
+            "--as",
+            dest="agent",
+            default=os.environ.get("MSGBOARD_AGENT", "human"),
+            help="name recorded on the notice (default: human)",
+        )
     sub.add_parser(
         "post-task",
         help="post a task from a JSON object on stdin (used by the web UI)",
@@ -238,6 +252,17 @@ def main() -> None:
         return
     if args.cmd == "post-task":
         raise SystemExit(_post_task(Board(args.db), sys.stdin.read()))
+    if args.cmd in ("archive", "unarchive"):
+        board = Board(args.db)
+        try:
+            if args.cmd == "archive":
+                board.archive_board(args.agent, args.board)
+            else:
+                board.unarchive_board(args.agent, args.board)
+        except BoardError as exc:
+            raise SystemExit(str(exc)) from exc
+        print(f"{args.cmd}d {args.board}")
+        return
     if args.cmd in ("pause", "resume"):
         board = Board(args.db)
         try:

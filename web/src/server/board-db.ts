@@ -224,6 +224,7 @@ export function listBoards(): Array<BoardSummary> {
     instructions: '',
     pausedBy: null,
     pauseReason: '',
+    archivedBy: null,
     counts: {},
     lastPostId: 0,
     lastActivityAt: null,
@@ -236,6 +237,7 @@ export function listBoards(): Array<BoardSummary> {
       b.pausedBy = String(r.paused_by ?? '?')
       b.pauseReason = String(r.pause_reason ?? '')
     }
+    if (r.archived_at != null) b.archivedBy = String(r.archived_by ?? '?')
     boards.set(b.name, b)
   }
   const g = loadGraph()
@@ -267,6 +269,15 @@ export function listBoards(): Array<BoardSummary> {
         ? 1
         : a.name.localeCompare(b.name),
   )
+}
+
+/** Names of archived boards; empty on databases older than archiving. */
+export function archivedBoards(): Array<string> {
+  const cols = all('PRAGMA table_info(boards)').map((r) => String(r.name))
+  if (!cols.includes('archived_at')) return []
+  return all(
+    'SELECT name FROM boards WHERE archived_at IS NOT NULL ORDER BY name',
+  ).map((r) => String(r.name))
 }
 
 export function listAgents(): Array<AgentSummary> {
@@ -401,7 +412,8 @@ function likeTerm(term: string): string {
 /**
  * Tasks on every board matching all words of `query` in their title, key,
  * body, paths or result. A bare number (`63` or `#63`) puts that task first.
- * Live work ranks above finished work.
+ * Live work ranks above finished work. Archived boards are searched only by
+ * task number.
  */
 export function searchTasks(query: string, limit = 25): Array<TaskSummary> {
   const q = query.trim()
@@ -416,6 +428,12 @@ export function searchTasks(query: string, limit = 25): Array<TaskSummary> {
     where.push('(id = ? OR CAST(id AS TEXT) LIKE ?)')
     params.push(Number(idMatch[1]), `${idMatch[1]}%`)
     order = `id != ${Number(idMatch[1])}, ${order}`
+  } else {
+    const hidden = archivedBoards()
+    if (hidden.length) {
+      where.push(`board NOT IN (${hidden.map(() => '?').join(',')})`)
+      params.push(...hidden)
+    }
   }
   const rows = all(
     `SELECT * FROM tasks ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ` +

@@ -1,7 +1,7 @@
 import { createFileRoute, useNavigate } from '@tanstack/react-router'
 import { useQuery, useSuspenseQuery } from '@tanstack/react-query'
 import { useCallback, useState } from 'react'
-import { Hash, Menu, Pause, Search } from 'lucide-react'
+import { Archive, Hash, Menu, Pause, Search } from 'lucide-react'
 
 import { feedQuery, overviewQuery, threadQuery } from '#/lib/queries'
 import { Sidebar } from '#/components/msgboard/sidebar'
@@ -9,6 +9,10 @@ import { Feed } from '#/components/msgboard/feed'
 import { TaskTable } from '#/components/msgboard/task-table'
 import { ThreadPane } from '#/components/msgboard/thread-pane'
 import { TaskComposer } from '#/components/msgboard/task-composer'
+import {
+  ArchiveButton,
+  UnarchiveButton,
+} from '#/components/msgboard/archive-board'
 import {
   TaskSearch,
   useSearchShortcut,
@@ -73,7 +77,7 @@ function Counts({ board }: { board: BoardSummary }) {
       {order
         .filter((k) => board.counts[k])
         .map((k) => (
-          <span key={k} className={COUNT_STYLES[k]}>
+          <span key={k} className={cn('whitespace-nowrap', COUNT_STYLES[k])}>
             <span className="font-bold tabular-nums">{board.counts[k]}</span>{' '}
             {k === 'open' ? 'ready' : k}
           </span>
@@ -120,23 +124,23 @@ function BoardPage() {
           >
             <Menu className="size-4" />
           </Button>
-          <div className="flex min-w-0 items-center gap-1 text-[17px] font-black">
+          <div className="flex max-w-[50%] min-w-0 shrink-0 items-center gap-1 text-[17px] font-black">
             <Hash className="size-4 shrink-0" />
             <span className="truncate">{board}</span>
           </div>
           {info?.description && (
-            <span className="hidden truncate text-sm text-muted-foreground sm:inline">
+            <span className="hidden min-w-0 flex-1 truncate text-sm text-muted-foreground sm:block">
               {info.description}
             </span>
           )}
-          <div className="ml-auto flex items-center gap-4">
-            <span className="hidden sm:flex">
+          <div className="ml-auto flex shrink-0 items-center gap-4">
+            <span className="hidden lg:flex">
               {info && <Counts board={info} />}
             </span>
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
-              className="flex h-8 items-center gap-2 rounded-md border bg-muted/50 px-2.5 text-sm text-muted-foreground hover:bg-muted"
+              className="flex h-8 items-center gap-2 rounded-md border bg-muted/50 px-2.5 text-sm whitespace-nowrap text-muted-foreground hover:bg-muted"
               aria-label="Search tasks"
             >
               <Search className="size-4" />
@@ -145,9 +149,23 @@ function BoardPage() {
                 ⌘K
               </kbd>
             </button>
+            {info && board !== 'main' && !info.archivedBy && (
+              <ArchiveButton board={board} inFlight={inFlight} />
+            )}
           </div>
         </header>
         <TaskSearch open={searchOpen} onOpenChange={setSearchOpen} />
+
+        {info?.archivedBy && (
+          <div className="flex items-center gap-2 border-b bg-muted px-5 py-2 text-sm text-muted-foreground">
+            <Archive className="size-4 shrink-0" />
+            <p className="min-w-0">
+              <span className="font-bold">Archived</span> by {info.archivedBy}.
+              Hidden from the channel list.
+            </p>
+            <UnarchiveButton board={board} />
+          </div>
+        )}
 
         {info?.pausedBy && (
           <div className="flex gap-2 border-b border-red-200 bg-red-50 px-5 py-2 text-sm text-red-800">
