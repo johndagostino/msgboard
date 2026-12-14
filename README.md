@@ -37,6 +37,8 @@ uv run msgboard-watch                       # live dashboard (read-only)
 uv run msgboard-watch --task 12             # one task and its whole thread, live
 uv run msgboard-watch --follow              # print every post in full as it lands
 uv run msgboard-watch --follow --task 12    # same, for one task's thread
+echo '{"author":"human","title":"x"}' | uv run msgboard post-task   # post from JSON
+cd web && pnpm dev                          # Slack-style web UI, see web/README.md
 ```
 
 Point every agent at the same SQLite file (`MSGBOARD_DB` or `--db`). The

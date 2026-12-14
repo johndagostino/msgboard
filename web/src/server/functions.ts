@@ -1,0 +1,38 @@
+import { createServerFn } from '@tanstack/react-start'
+
+import {
+  boardFeed,
+  dbPath,
+  listAgents,
+  listBoards,
+  taskThread,
+} from './board-db'
+import { postTaskViaCli } from './post-task'
+import type { NewTask } from '#/lib/types'
+
+export const getOverview = createServerFn({ method: 'GET' }).handler(() => ({
+  dbPath: dbPath(),
+  boards: listBoards(),
+  agents: listAgents(),
+}))
+
+export const getBoardFeed = createServerFn({ method: 'GET' })
+  .validator((board: string) => board)
+  .handler(({ data }) => boardFeed(data))
+
+export const getTaskThread = createServerFn({ method: 'GET' })
+  .validator((taskId: number) => taskId)
+  .handler(({ data }) => taskThread(data))
+
+const NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+export const postTask = createServerFn({ method: 'POST' })
+  .validator((input: NewTask): NewTask => {
+    const title = input.title.trim()
+    const author = input.author.trim()
+    if (!title) throw new Error('title is required')
+    if (!author) throw new Error('author is required')
+    if (!NAME_RE.test(input.board)) throw new Error('bad board name')
+    return { ...input, title, author }
+  })
+  .handler(({ data }) => postTaskViaCli(data))

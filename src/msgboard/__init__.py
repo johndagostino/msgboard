@@ -6,6 +6,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import sys
 import time
 from typing import Any
 
@@ -128,6 +129,40 @@ async def _call(url: str, tool: str, arguments: dict[str, Any]) -> Any:
     return texts
 
 
+POST_TASK_FIELDS: frozenset[str] = frozenset(
+    {
+        "author",
+        "title",
+        "body",
+        "paths",
+        "specs",
+        "priority",
+        "board",
+        "key",
+        "depends_on",
+        "needs_review",
+        "from_task",
+    }
+)
+
+
+def _post_task(board: Board, raw: str) -> int:
+    """Post one task described by a JSON object; print the result as JSON."""
+    try:
+        spec = json.loads(raw)
+        if not isinstance(spec, dict):
+            raise BoardError("expected a JSON object")
+        unknown = sorted(set(spec) - POST_TASK_FIELDS)
+        if unknown:
+            raise BoardError(f"unknown fields: {', '.join(unknown)}")
+        result = board.post_task(**spec)
+    except (BoardError, json.JSONDecodeError, TypeError) as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="msgboard")
     parser.add_argument("--db", default=os.environ.get("MSGBOARD_DB", "msgboard.db"))
@@ -158,6 +193,10 @@ def main() -> None:
         if name == "pause":
             sp.add_argument("--reason", default="")
             sp.add_argument("--wait", action="store_true", help="block until drained")
+    sub.add_parser(
+        "post-task",
+        help="post a task from a JSON object on stdin (used by the web UI)",
+    )
     call = sub.add_parser("call", help="call a tool on a running HTTP board server")
     call.add_argument("tool")
     call.add_argument("arguments", nargs="?", default="{}", help="JSON object")
@@ -197,6 +236,8 @@ def main() -> None:
     if args.cmd == "boards":
         _boards(Board(args.db))
         return
+    if args.cmd == "post-task":
+        raise SystemExit(_post_task(Board(args.db), sys.stdin.read()))
     if args.cmd in ("pause", "resume"):
         board = Board(args.db)
         try:

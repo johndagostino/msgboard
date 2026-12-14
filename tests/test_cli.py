@@ -1,0 +1,60 @@
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+from msgboard.board import Board
+
+CLI: list[str] = [sys.executable, "-c", "from msgboard import main; main()"]
+
+
+def post_task(db: str, payload: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*CLI, "--db", db, "post-task"],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_post_task_reads_json_and_prints_the_task(tmp_path: Path) -> None:
+    db = str(tmp_path / "b.db")
+    board = Board(db)
+    board.create_board("web", "lead")
+    first = board.post_task("lead", "upstream", board="web", key="up")["task"]
+
+    proc = post_task(
+        db,
+        {
+            "author": "human",
+            "board": "web",
+            "title": "From the browser",
+            "body": "do **it**",
+            "paths": ["web/src"],
+            "key": "browser",
+            "depends_on": ["up"],
+            "needs_review": True,
+        },
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    task = json.loads(proc.stdout)["task"]
+    assert task["title"] == "From the browser"
+    assert task["board"] == "web"
+    assert task["created_by"] == "human"
+    assert task["depends_on"] == [first["id"]]
+    assert task["needs_review"] is True
+
+
+def test_post_task_reports_board_errors_as_json(tmp_path: Path) -> None:
+    db = str(tmp_path / "b.db")
+    Board(db)
+
+    proc = post_task(db, {"author": "human", "board": "nope", "title": "x"})
+
+    assert proc.returncode == 1
+    assert "nope" in json.loads(proc.stdout)["error"]
