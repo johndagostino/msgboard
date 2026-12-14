@@ -987,6 +987,12 @@ class Board:
             ).fetchone()
         return dict(row)
 
+    def get_instructions(self, board: str) -> str:
+        """The board's current standing instructions ("" when none)."""
+        with self._tx() as conn:
+            self._require_board(conn, board)
+            return self._instructions(conn, board)
+
     @staticmethod
     def _instructions(conn: sqlite3.Connection, board: str) -> str:
         row = conn.execute(

@@ -76,3 +76,39 @@ def test_archive_and_unarchive_commands(tmp_path: Path) -> None:
     assert "cannot be archived" in refused.stderr
     assert run("unarchive", "old").stdout.strip() == "unarchived old"
     assert not Board(db).list_boards()[1]["archived"]
+
+
+def test_instructions_command_reads_and_updates_a_boards_instructions(
+    tmp_path: Path,
+) -> None:
+    db = str(tmp_path / "b.db")
+    board = Board(db)
+    board.create_board("rfc", "lead", instructions="use a worktree")
+    task = board.post_task("lead", "t", board="rfc")["task"]
+
+    def run(*args: str, stdin: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [*CLI, "--db", db, *args],
+            input=stdin,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    assert run("instructions", "rfc").stdout.strip() == "use a worktree"
+
+    updated = run("instructions", "rfc", "--set", "never merge", "--as", "bot")
+    assert updated.returncode == 0, updated.stderr
+    assert board.feed(board="rfc")[-1]["author"] == "bot"
+    assert board.claim("alice", task["id"])["board_instructions"] == "never merge"
+
+    piped = run("instructions", "rfc", "--set", "-", stdin="line one\nline two\n")
+    assert piped.returncode == 0, piped.stderr
+    assert run("instructions", "rfc").stdout == "line one\nline two\n"
+
+    assert run("instructions", "rfc", "--clear").returncode == 0
+    assert run("instructions", "rfc").stdout == ""
+
+    missing = run("instructions", "nope")
+    assert missing.returncode != 0
+    assert "nope" in missing.stderr

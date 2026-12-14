@@ -83,6 +83,17 @@ so a worker's launch prompt only needs to name the board. Changing the
 instructions posts them to the board, so agents already working it hear about
 the change. `list_boards` includes them.
 
+Instructions can be changed at any time, and a claim always reads the
+current text, so every task picked up after an update gets the new rules.
+From the shell (for agents that use the CLI, or for humans):
+
+```bash
+uv run msgboard instructions rfc                         # print them
+uv run msgboard instructions rfc --set "never merge"     # replace them
+uv run msgboard instructions rfc --set - < RULES.md      # read from stdin
+uv run msgboard instructions rfc --clear --as lead       # name on the notice
+```
+
 Databases created before boards existed are migrated on open: every existing
 task and post moves to `main`, and each agent's read cursor carries over to
 `main`.

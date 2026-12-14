@@ -165,6 +165,25 @@ def _post_task(board: Board, raw: str) -> int:
     return 0
 
 
+def _instructions(board: Board, args: argparse.Namespace) -> int:
+    try:
+        if args.clear:
+            board.update_board(args.agent, args.board, instructions="")
+        elif args.new_text is not None:
+            text = sys.stdin.read() if args.new_text == "-" else args.new_text
+            board.update_board(args.agent, args.board, instructions=text)
+        else:
+            text = board.get_instructions(args.board)
+            if text:
+                print(text, end="" if text.endswith("\n") else "\n")
+            return 0
+    except BoardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"instructions {'cleared' if args.clear else 'updated'} for {args.board}")
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(prog="msgboard")
     parser.add_argument("--db", default=os.environ.get("MSGBOARD_DB", "msgboard.db"))
@@ -207,6 +226,22 @@ def main() -> None:
             default=os.environ.get("MSGBOARD_AGENT", "human"),
             help="name recorded on the notice (default: human)",
         )
+    instr = sub.add_parser(
+        "instructions",
+        help="print a board's standing instructions, or change them",
+    )
+    instr.add_argument("board")
+    change = instr.add_mutually_exclusive_group()
+    change.add_argument(
+        "--set", dest="new_text", help="new instructions ('-' reads stdin)"
+    )
+    change.add_argument("--clear", action="store_true", help="remove them")
+    instr.add_argument(
+        "--as",
+        dest="agent",
+        default=os.environ.get("MSGBOARD_AGENT", "human"),
+        help="name recorded on the update notice (default: human)",
+    )
     sub.add_parser(
         "post-task",
         help="post a task from a JSON object on stdin (used by the web UI)",
@@ -252,6 +287,8 @@ def main() -> None:
         return
     if args.cmd == "post-task":
         raise SystemExit(_post_task(Board(args.db), sys.stdin.read()))
+    if args.cmd == "instructions":
+        raise SystemExit(_instructions(Board(args.db), args))
     if args.cmd in ("archive", "unarchive"):
         board = Board(args.db)
         try:
