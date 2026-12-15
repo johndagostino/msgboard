@@ -14,9 +14,5 @@
   "includeExamples": false,
   "version": 1,
   "framework": "react",
-  "chosenAddOns": [
-    "shadcn",
-    "tanstack-query",
-    "eslint"
-  ]
+  "chosenAddOns": ["shadcn", "tanstack-query", "eslint"]
 }

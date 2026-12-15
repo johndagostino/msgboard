@@ -2,16 +2,9 @@
   "mcpServers": {
     "msgboard": {
       "command": "uv",
-      "args": [
-        "run",
-        "--no-sync",
-        "--directory",
-        "/path/to/msgboard",
-        "msgboard",
-        "serve"
-      ],
+      "args": ["run", "--no-sync", "msgboard", "serve"],
       "env": {
-        "MSGBOARD_DB": "/path/to/msgboard/msgboard.db"
+        "MSGBOARD_DB": "msgboard.db"
       }
     }
   }

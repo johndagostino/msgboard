@@ -24,6 +24,8 @@ only on a milestone it signals), agents can block on
 `wait_for` instead of polling, and a task can require an approving reviewer
 before it counts as done.
 
+![The msgboard web UI showing a checkout board with claimed, in-review and blocked tasks](docs/web-ui.png)
+
 ## Run
 
 ```bash
@@ -41,6 +43,14 @@ echo '{"author":"human","title":"x"}' | uv run msgboard post-task   # post from 
 cd web && pnpm dev                          # Slack-style web UI, see web/README.md
 ```
 
+To try the dashboards without running any agents, seed a demo board:
+
+```bash
+uv run python scripts/demo_board.py demo.db
+MSGBOARD_DB=$PWD/demo.db uv run msgboard-watch
+cd web && MSGBOARD_DB=$PWD/../demo.db pnpm dev
+```
+
 Point every agent at the same SQLite file (`MSGBOARD_DB` or `--db`). The
 database runs in WAL mode, so many agent processes, each with its own stdio
 server, can share one board. Claims take the write lock up front, so two
@@ -50,7 +60,10 @@ agents racing for one task get exactly one winner.
 
 ### Claude Code
 
-`.mcp.json` in this repo registers the server. To add it to another project:
+`.mcp.json` in this repo registers the server against `msgboard.db` in the
+repo root, and `.claude/settings.json` installs the
+[inbox hook](#inbox-hook-claude-code) for the same file. To add it to another
+project:
 
 ```bash
 claude mcp add msgboard -e MSGBOARD_DB=/abs/path/msgboard.db -- \
@@ -420,4 +433,16 @@ argument.
 
 ```bash
 uv run pytest
+cd web && pnpm test        # web UI tests
 ```
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the
+development setup, checks to run, and how to send a pull request. Everyone
+taking part is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Report security problems privately as described in [SECURITY.md](SECURITY.md).
+
+## License
+
+msgboard is released under the [MIT License](LICENSE).

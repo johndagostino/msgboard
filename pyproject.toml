@@ -3,6 +3,17 @@ name = "msgboard"
 version = "0.1.0"
 description = "Shared SQLite task board for coding agents, served over MCP"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["mcp", "agents", "sqlite", "task-board", "claude"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development",
+]
 authors = [
     { name = "John D'Agostino", email = "john.dagostino@gmail.com" }
 ]
