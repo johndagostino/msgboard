@@ -42,6 +42,25 @@ describe('isEvent', () => {
 })
 
 describe('describeEvent', () => {
+  it('shows a task pause with its reason as detail', () => {
+    const view = describeEvent(
+      post('paused', 'released and paused by w4: region disabled'),
+    )
+    expect(view).toMatchObject({
+      summary: 'released and paused by w4',
+      detail: 'region disabled',
+    })
+  })
+
+  it('treats a reopen as an event and keeps its reason', () => {
+    const reopen = post('reopened', 'reopened paused by lead: still needed')
+    expect(isEvent(reopen)).toBe(true)
+    expect(describeEvent(reopen)).toMatchObject({
+      summary: 'reopened paused by lead',
+      detail: 'still needed',
+    })
+  })
+
   it('drops the generated claim text', () => {
     const view = describeEvent(post('claim', 'w4 claimed task'))
     expect(view).toMatchObject({

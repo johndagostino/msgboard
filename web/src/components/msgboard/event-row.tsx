@@ -7,6 +7,7 @@ import {
   Lock,
   Pause,
   Play,
+  RotateCcw,
   ScrollText,
   SquarePlus,
   Timer,
@@ -44,6 +45,7 @@ export const EVENT_KINDS: ReadonlySet<string> = new Set([
   'signal',
   'paused',
   'resumed',
+  'reopened',
   'instructions',
 ])
 
@@ -133,6 +135,16 @@ export function describeEvent(post: Post): EventView {
         icon: post.kind === 'blocked' ? Lock : Unlock,
         tone: post.kind === 'blocked' ? 'text-red-600' : 'text-green-600',
         actor: actorOf(post),
+        summary: first,
+        detail: rest.join(': ') || undefined,
+      }
+    }
+    case 'reopened': {
+      const [first, ...rest] = body.split(/:\s+/)
+      return {
+        icon: RotateCcw,
+        tone: 'text-blue-600',
+        actor: null,
         summary: first,
         detail: rest.join(': ') || undefined,
       }

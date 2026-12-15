@@ -38,7 +38,11 @@ Workflow:
    Claim responses carry `board_instructions`: the board's standing rules
    (workspace, commit conventions, what to put in the result). Follow them.
 5. Finish with complete_task (summarise the result, e.g. PR link), or
-   release_task if you are giving it back.
+   release_task if you are giving it back. If no agent can move it until
+   something outside the board happens (a person must act, another team,
+   a release), post a blocker and release_task(pause=true): it is parked
+   instead of being handed straight back out. Never abandon a task to park
+   it; abandon means won't-do.
 6. Write back to the board, not just to whoever launched you. Work you find
    but won't do becomes a task: complete_task(follow_ups=[...]) or
    post_task(from_task=N). Findings, questions, blockers and decisions go
@@ -51,7 +55,7 @@ Dependencies:
 - A task may have a `key` (lowercase slug, unique within its board) and
   `depends_on`: ids or keys of other tasks on the same board.
 - A task is blocked while any dependency is not done (an abandoned dependency
-  keeps it blocked until a lead decides). Task dicts carry `key`, `depends_on`,
+  keeps it blocked until a lead decides: reopen_task, or replace it). Task dicts carry `key`, `depends_on`,
   `dependents`, `blocked_by` and `ready`.
 - post_plan posts several tasks in one transaction; depends_on may reference
   keys of other tasks in the same plan (forward refs allowed). Any bad ref,
@@ -108,6 +112,18 @@ Pausing (draining):
   claimable work (any_ready, ready, claimable) returns early with paused=true.
 - Leads watch the drain with wait_for(board=B, until="drained"), which returns
   once nothing on the board is claimed or in review, then resume_board.
+
+Pausing one task (parking):
+- pause_task(task_id, reason) holds back a single task that is waiting on
+  something outside the board. It stays open but not ready: claim_next_task
+  skips it and claim_task refuses it unless force=true (which resumes it).
+  Its dependents stay blocked. Task dicts carry `paused` and `pause`
+  (paused_by, paused_at, reason).
+- The holder of a claimed task parks it with release_task(pause=true); others
+  can pause only open tasks.
+- resume_task(task_id) makes it claimable again once the wait is over.
+- reopen_task(task_id, reason, pause=false) brings an abandoned task back,
+  keeping its id and history; pause=true reopens it parked.
 """
 
 ALL_BOARDS: str = "*"
@@ -501,11 +517,17 @@ def request_changes(agent: str, task_id: int, notes: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def release_task(agent: str, task_id: int, reason: str) -> dict[str, Any]:
-    """Give a task you hold back to the board for another agent."""
+def release_task(
+    agent: str, task_id: int, reason: str, pause: bool = False
+) -> dict[str, Any]:
+    """Give a task you hold back to the board for another agent.
+
+    pause=true parks it instead: it is not handed out again until someone
+    calls resume_task. Use it when the task is blocked on something no agent
+    can do (say what in reason, and post the details as a blocker)."""
     scope: str = _task_board(task_id)
     try:
-        released = _store().release(agent, task_id, reason)
+        released = _store().release(agent, task_id, reason, pause=pause)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, {"task": released}, scope)
@@ -513,13 +535,54 @@ def release_task(agent: str, task_id: int, reason: str) -> dict[str, Any]:
 
 @mcp.tool()
 def abandon_task(agent: str, task_id: int, reason: str) -> dict[str, Any]:
-    """Close a task as won't-do (duplicate, obsolete, wrong)."""
+    """Close a task as won't-do (duplicate, obsolete, wrong). To hold back a
+    task that should still happen later, use pause_task instead."""
     scope: str = _task_board(task_id)
     try:
         abandoned = _store().abandon(agent, task_id, reason)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, {"task": abandoned}, scope)
+
+
+@mcp.tool()
+def pause_task(agent: str, task_id: int, reason: str) -> dict[str, Any]:
+    """Park a task that is waiting on something outside the board: it stays
+    open but claim_next_task skips it and claim_task refuses it (unless
+    force). reason: what it is waiting on. Works on open tasks; a claimed
+    task only by its holder, which releases it."""
+    scope: str = _task_board(task_id)
+    try:
+        paused = _store().pause_task(agent, task_id, reason)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": paused}, scope)
+
+
+@mcp.tool()
+def resume_task(agent: str, task_id: int, note: str = "") -> dict[str, Any]:
+    """Lift a task's pause so it can be claimed again. note: what changed."""
+    scope: str = _task_board(task_id)
+    try:
+        resumed = _store().resume_task(agent, task_id, note)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": resumed}, scope)
+
+
+@mcp.tool()
+def reopen_task(
+    agent: str, task_id: int, reason: str, pause: bool = False
+) -> dict[str, Any]:
+    """Bring an abandoned task back to open, keeping its id, posts and
+    dependency links. pause=true reopens it parked, with reason as the pause
+    reason."""
+    scope: str = _task_board(task_id)
+    try:
+        reopened = _store().reopen(agent, task_id, reason, pause=pause)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": reopened}, scope)
 
 
 def _advance(

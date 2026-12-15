@@ -8,6 +8,7 @@ import {
   CircleDot,
   Eye,
   Lock,
+  Pause,
   XCircle,
 } from 'lucide-react'
 
@@ -96,6 +97,10 @@ export function isBlocked(t: TaskSummary): boolean {
   return t.status === 'open' && t.waitsOn.length > 0
 }
 
+export function isPaused(t: TaskSummary): boolean {
+  return t.status === 'open' && t.pausedBy != null
+}
+
 export function StatusBadge({
   task,
   className,
@@ -127,6 +132,19 @@ export function StatusBadge({
         )}
       >
         <Eye className="size-3" /> review
+      </span>
+    )
+  if (isPaused(task))
+    return (
+      <span
+        className={cn(
+          base,
+          'bg-yellow-50 text-yellow-800 ring-yellow-300',
+          className,
+        )}
+        title={task.pauseReason || undefined}
+      >
+        <Pause className="size-3" /> paused
       </span>
     )
   if (isBlocked(task))
@@ -190,6 +208,13 @@ export function LeaseClock({ task, now }: { task: TaskSummary; now: number }) {
 }
 
 export function Who({ task }: { task: TaskSummary }) {
+  if (isPaused(task))
+    return (
+      <span className="text-xs text-yellow-800" title={task.pauseReason}>
+        <AuthorName name={task.pausedBy ?? '?'} />
+        {task.pauseReason ? `: ${task.pauseReason}` : ' paused it'}
+      </span>
+    )
   if (isBlocked(task))
     return (
       <span className="text-xs text-red-600">

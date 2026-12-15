@@ -207,6 +207,14 @@ function toTask(r: Row, g: Graph, stats: Map<number, ReplyStats>): TaskSummary {
     specs: jsonList(r.specs),
     result: str(r.result),
     spawnedFrom: num(r.spawned_from),
+    pausedBy:
+      status === 'open' && r.paused_at != null
+        ? String(r.paused_by ?? '?')
+        : null,
+    pauseReason:
+      status === 'open' && r.paused_at != null
+        ? String(r.pause_reason ?? '')
+        : '',
     dependsOn: [...new Set(g.deps.get(id) ?? [])],
     waitsOn: status === 'open' ? waits.map(([, label]) => label) : [],
     signals: g.raised.get(id) ?? [],
@@ -241,7 +249,8 @@ export function listBoards(): Array<BoardSummary> {
     boards.set(b.name, b)
   }
   const g = loadGraph()
-  for (const r of all('SELECT id, board, status FROM tasks')) {
+  // SELECT * so databases older than task pausing (no paused_at) still load.
+  for (const r of all('SELECT * FROM tasks')) {
     const name = String(r.board)
     const b = boards.get(name) ?? blank(name)
     boards.set(name, b)
@@ -250,7 +259,12 @@ export function listBoards(): Array<BoardSummary> {
       r.status === 'open' &&
       ((g.blocked.get(id)?.length ?? 0) > 0 ||
         (g.blockedSignals.get(id)?.length ?? 0) > 0)
-    const label = isBlocked ? 'blocked' : (String(r.status) as TaskStatus)
+    const isPaused = r.status === 'open' && r.paused_at != null
+    const label = isPaused
+      ? 'paused'
+      : isBlocked
+        ? 'blocked'
+        : (String(r.status) as TaskStatus)
     b.counts[label] = (b.counts[label] ?? 0) + 1
   }
   for (const r of all(

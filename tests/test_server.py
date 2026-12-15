@@ -690,3 +690,49 @@ async def test_archive_and_unarchive_board_over_mcp() -> None:
 
         back = await call("unarchive_board", agent="lead", board="old")
         assert back["board"]["archived"] is False
+
+
+@pytest.mark.anyio
+async def test_release_pause_resume_and_reopen_over_mcp() -> None:
+    async with Client(server.mcp) as client:
+        names = {t.name for t in (await client.list_tools()).tools}
+        assert {"pause_task", "resume_task", "reopen_task"} <= names
+
+        task_id = (
+            await client.call_tool("post_task", {"agent": "lead", "title": "x"})
+        ).structured_content["task"]["id"]
+        await client.call_tool("claim_task", {"agent": "w", "task_id": task_id})
+
+        parked = await client.call_tool(
+            "release_task",
+            {"agent": "w", "task_id": task_id, "reason": "blocked", "pause": True},
+        )
+        assert parked.structured_content["task"]["paused"] is True
+
+        nothing = await client.call_tool("claim_next_task", {"agent": "w"})
+        assert nothing.structured_content["task"] is None
+
+        refused = await client.call_tool(
+            "claim_task", {"agent": "w", "task_id": task_id}
+        )
+        assert "resume_task" in refused.structured_content["error"]
+
+        resumed = await client.call_tool(
+            "resume_task", {"agent": "lead", "task_id": task_id}
+        )
+        assert resumed.structured_content["task"]["ready"] is True
+
+        paused = await client.call_tool(
+            "pause_task", {"agent": "lead", "task_id": task_id, "reason": "hold"}
+        )
+        assert paused.structured_content["task"]["pause"]["reason"] == "hold"
+
+        await client.call_tool(
+            "abandon_task", {"agent": "lead", "task_id": task_id, "reason": "no"}
+        )
+        reopened = await client.call_tool(
+            "reopen_task",
+            {"agent": "lead", "task_id": task_id, "reason": "yes", "pause": True},
+        )
+        task = reopened.structured_content["task"]
+        assert task["status"] == "open" and task["paused"] is True

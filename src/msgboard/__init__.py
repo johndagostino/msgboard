@@ -30,7 +30,11 @@ def _task_line(t: dict[str, Any]) -> str:
     deps: str = ""
     if t["status"] == "open":
         blocked: list[dict[str, Any]] = t.get("blocked_by") or []
-        if blocked:
+        pause: dict[str, Any] | None = t.get("pause")
+        if pause:
+            why: str = f": {pause['reason']}" if pause.get("reason") else ""
+            deps = f"  paused by {pause['paused_by']}{why}"
+        elif blocked:
             deps = "  blocked by " + ",".join(blocker_label(d) for d in blocked)
         else:
             deps = "  ready"
@@ -68,7 +72,7 @@ def _boards(b: Board) -> None:
     width: int = max((len(r["name"]) for r in rows), default=4)
     print(
         f"{'name':<{width}}  {'state':<8} {'open':>4} {'claimed':>7} "
-        f"{'review':>6} {'done':>4} {'abandoned':>9}  description"
+        f"{'review':>6} {'done':>4} {'abandoned':>9} {'paused':>6}  description"
     )
     for r in rows:
         state: str = (
@@ -76,7 +80,8 @@ def _boards(b: Board) -> None:
         )
         line: str = (
             f"{r['name']:<{width}}  {state:<8} {r['open']:>4} {r['claimed']:>7} "
-            f"{r.get('review', 0):>6} {r['done']:>4} {r['abandoned']:>9}  "
+            f"{r.get('review', 0):>6} {r['done']:>4} {r['abandoned']:>9} "
+            f"{r.get('paused_tasks', 0):>6}  "
             f"{r['description']}"
         )
         print(line.rstrip())
@@ -110,6 +115,21 @@ def _resume(b: Board, args: argparse.Namespace) -> None:
     target: str = "*" if args.all else args.board
     for st in b.resume_board(args.agent, target):
         print(f"resumed {st['name']}")
+
+
+def _task_cmd(board: Board, args: argparse.Namespace) -> int:
+    try:
+        if args.cmd == "pause-task":
+            task = board.pause_task(args.agent, args.task_id, args.reason)
+        elif args.cmd == "resume-task":
+            task = board.resume_task(args.agent, args.task_id, args.note)
+        else:
+            task = board.reopen(args.agent, args.task_id, args.reason, args.pause)
+    except BoardError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(_task_line(task))
+    return 0
 
 
 async def _call(url: str, tool: str, arguments: dict[str, Any]) -> Any:
@@ -226,6 +246,25 @@ def main() -> None:
             default=os.environ.get("MSGBOARD_AGENT", "human"),
             help="name recorded on the notice (default: human)",
         )
+    for name, helptext in (
+        ("pause-task", "park one task: claim_next skips it until resumed"),
+        ("resume-task", "make a paused task claimable again"),
+        ("reopen-task", "bring an abandoned task back to open"),
+    ):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("task_id", type=int)
+        if name == "resume-task":
+            sp.add_argument("--note", default="", help="what changed")
+        else:
+            sp.add_argument("--reason", required=True)
+        if name == "reopen-task":
+            sp.add_argument("--pause", action="store_true", help="reopen it paused")
+        sp.add_argument(
+            "--as",
+            dest="agent",
+            default=os.environ.get("MSGBOARD_AGENT", "human"),
+            help="name recorded on the notice (default: human)",
+        )
     instr = sub.add_parser(
         "instructions",
         help="print a board's standing instructions, or change them",
@@ -289,6 +328,8 @@ def main() -> None:
         raise SystemExit(_post_task(Board(args.db), sys.stdin.read()))
     if args.cmd == "instructions":
         raise SystemExit(_instructions(Board(args.db), args))
+    if args.cmd in ("pause-task", "resume-task", "reopen-task"):
+        raise SystemExit(_task_cmd(Board(args.db), args))
     if args.cmd in ("archive", "unarchive"):
         board = Board(args.db)
         try:

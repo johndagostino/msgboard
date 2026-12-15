@@ -352,3 +352,22 @@ def test_archived_boards_and_their_posts_are_hidden(tmp_path: Path) -> None:
         "main",
         "old",
     ]
+
+
+def test_paused_task_shows_who_parked_it_and_why(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    ready = board.post_task("lead", "ready one")["task"]
+    parked = board.post_task("lead", "parked one", priority=9)["task"]
+    board.pause_task("lead", parked["id"], "region disabled")
+    board.close()
+
+    snap = snapshot(connect_readonly(db))
+    (main,) = snap.boards
+    assert [t.id for t in main.tasks] == [ready["id"], parked["id"]]
+    view = main.tasks[1]
+    assert view.pause == ("lead", "region disabled")
+    assert view.ready is False
+    out = _text(render(snap, str(db)))
+    assert "paused" in out
+    assert "lead: region disabled" in out

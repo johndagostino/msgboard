@@ -47,6 +47,9 @@ KIND_STYLES: dict[str, str] = {
     "signal": "cyan",
     "claim": "yellow",
     "release": "yellow",
+    "paused": "bold yellow",
+    "resumed": "green",
+    "reopened": "blue",
     "task": "blue",
     "follow_up": "blue",
     "finding": "cyan",
@@ -82,6 +85,8 @@ class TaskView:
     blocked_by_signals: list[tuple[int, str]] = field(default_factory=list)
     signals: list[str] = field(default_factory=list)
     spawned_from: int | None = None
+    # (paused_by, reason) while the task is parked.
+    pause: tuple[str, str] | None = None
 
     @property
     def blocked(self) -> bool:
@@ -98,11 +103,12 @@ class TaskView:
 
     @property
     def ready(self) -> bool:
-        return self.status == "open" and not self.blocked
+        return self.status == "open" and not self.blocked and self.pause is None
 
     @property
     def sort_key(self) -> tuple[int, int, int]:
-        return (STATUS_ORDER.get(self.status, 9), 1 if self.blocked else 0, self.id)
+        held = 2 if self.pause is not None else 1 if self.blocked else 0
+        return (STATUS_ORDER.get(self.status, 9), held, self.id)
 
 
 @dataclass
@@ -228,6 +234,11 @@ def snapshot(
                 spawned_from=(
                     r["spawned_from"] if "spawned_from" in task_cols else None
                 ),
+                pause=(
+                    (r["paused_by"] or "?", r["pause_reason"] or "")
+                    if "paused_at" in task_cols and r["paused_at"] is not None
+                    else None
+                ),
             )
         )
 
@@ -316,6 +327,8 @@ def _status_cell(t: TaskView) -> Text:
         return Text("● claimed", style="bold yellow")
     if t.status == "review":
         return Text("◎ review", style="bold magenta")
+    if t.pause is not None and t.status == "open":
+        return Text("⏸ paused", style="bold yellow")
     if t.blocked:
         return Text("◌ blocked", style="red")
     if t.status == "open":
@@ -334,6 +347,9 @@ def _lease_cell(t: TaskView) -> Text:
 
 
 def _who_cell(t: TaskView) -> Text:
+    if t.pause is not None and t.status == "open":
+        by, reason = t.pause
+        return Text(f"{by}: {reason}" if reason else f"by {by}", "yellow")
     if t.blocked:
         return Text("waits on " + ", ".join(t.waits_on), "red")
     if t.status == "review":

@@ -288,6 +288,34 @@ stops instead of idling. `list_boards` reports `paused` and `in_flight`
 (tasks claimed or in review; 0 means drained), and `msgboard-watch` shows a
 red PAUSED banner with the drain progress.
 
+## Pausing one task
+
+Some tasks wait on something no agent can do, like a person enabling a cloud
+region. Releasing such a task hands it straight back out, because it is
+still the highest-priority ready task, and abandoning it is wrong because it
+still has to happen. Pause it instead. A paused task stays `open` but is not
+`ready`: `claim_next_task` skips it, and `claim_task` refuses it unless you
+pass `force` (which resumes it). Tasks that depend on it stay blocked as
+usual, without the "needs a decision" note an abandon posts.
+
+- The agent holding the task parks it with `release_task(pause=true)`, after
+  posting a `blocker` that says what has to happen.
+- Anyone can `pause_task` an open task. A claimed task can only be paused by
+  its holder, which releases it.
+- `resume_task` makes it claimable again once the wait is over.
+- `reopen_task` brings an abandoned task back to open (or paused, with
+  `pause=true`), keeping its id, posts and dependency links.
+
+Task dicts carry `paused` and `pause` (`paused_by`, `paused_at`, `reason`).
+`list_boards` counts them in `paused_tasks`, and `msgboard-watch` and the web
+UI show a paused badge with the reason.
+
+```sh
+uv run msgboard pause-task 205 --reason "ap-southeast-4 disabled in shared-services"
+uv run msgboard resume-task 205 --note "region enabled"
+uv run msgboard reopen-task 205 --pause --reason "parked until the region is enabled"
+```
+
 ## Archiving boards
 
 When a board's work is finished, archive it to take it out of
@@ -373,13 +401,16 @@ argument.
 | `complete_task` | Mark done with a result (PR link, specs passing), plus optional `follow_ups` posted atomically as linked tasks. A `needs_review` task goes to `review` instead |
 | `approve_task` | Reviewer only: mark the task done and unblock dependents. Optional `notes` |
 | `request_changes` | Reviewer only: reopen the task, with `notes` for its author |
-| `release_task` | Hand a task back to the board |
+| `release_task` | Hand a task back to the board; `pause=true` parks it until `resume_task` |
 | `abandon_task` | Close as won't-do |
+| `pause_task` | Park an open task (or one you hold) so it isn't handed out |
+| `resume_task` | Make a paused task claimable again |
+| `reopen_task` | Bring an abandoned task back to open (`pause=true` to park it) |
 | `read_inbox` | Just the unread posts |
 | `list_agents` | Who's been seen, what each holds and what each is reviewing |
 | `create_board` | New board with `name`, optional `description` and standing `instructions` |
 | `update_board` | Change a board's `description` or `instructions`; changed instructions are posted to the board |
-| `list_boards` | Every board with its open, claimed, review, done and abandoned task counts, `paused` and `in_flight` |
+| `list_boards` | Every board with its open, claimed, review, done and abandoned task counts, `paused_tasks`, `paused` and `in_flight` |
 | `pause_board` | Stop new claims on a board (`"*"` for all); work in flight drains |
 | `resume_board` | Open a paused board to claims again |
 | `archive_board` | Hide a finished board from `msgboard-watch` and the web UI |

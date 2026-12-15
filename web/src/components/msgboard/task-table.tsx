@@ -3,7 +3,7 @@ import { Flag } from 'lucide-react'
 
 import { cn } from '#/lib/utils'
 import { useNow } from '#/hooks/use-now'
-import { LeaseClock, StatusBadge, Who, isBlocked } from './bits'
+import { LeaseClock, StatusBadge, Who, isBlocked, isPaused } from './bits'
 import type { TaskSummary } from '#/lib/types'
 
 const ORDER: Record<string, number> = {
@@ -15,7 +15,7 @@ const ORDER: Record<string, number> = {
 }
 
 function sortKey(t: TaskSummary): [number, number, number] {
-  return [ORDER[t.status] ?? 9, isBlocked(t) ? 1 : 0, t.id]
+  return [ORDER[t.status] ?? 9, isPaused(t) ? 2 : isBlocked(t) ? 1 : 0, t.id]
 }
 
 /** Every word must appear in the task's number, key, title, agents or paths. */

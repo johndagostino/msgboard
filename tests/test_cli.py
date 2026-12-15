@@ -112,3 +112,37 @@ def test_instructions_command_reads_and_updates_a_boards_instructions(
     missing = run("instructions", "nope")
     assert missing.returncode != 0
     assert "nope" in missing.stderr
+
+
+def run_cli(db: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*CLI, "--db", db, *args], capture_output=True, text=True, check=False
+    )
+
+
+def test_pause_resume_and_reopen_task_commands(tmp_path: Path) -> None:
+    db = str(tmp_path / "b.db")
+    board = Board(db)
+    t = board.post_task("lead", "needs region")["task"]
+    board.abandon("lead", t["id"], "parked")
+    board.close()
+
+    reopened = run_cli(
+        db, "reopen-task", str(t["id"]), "--pause", "--reason", "region off"
+    )
+    assert reopened.returncode == 0, reopened.stderr
+    assert "paused by human: region off" in reopened.stdout
+
+    again = run_cli(db, "pause-task", str(t["id"]), "--reason", "still off")
+    assert again.returncode == 0, again.stderr
+
+    resumed = run_cli(db, "resume-task", str(t["id"]), "--note", "enabled")
+    assert resumed.returncode == 0, resumed.stderr
+    assert "ready" in resumed.stdout
+
+    shown = run_cli(db, "boards")
+    assert "paused" in shown.stdout
+
+    bad = run_cli(db, "reopen-task", str(t["id"]), "--reason", "x")
+    assert bad.returncode == 1
+    assert "only abandoned tasks" in bad.stderr

@@ -150,3 +150,27 @@ b.archive_board("lead", "old")`,
     expect(searchTasks(`#${id}`)[0]?.id).toBe(id)
   })
 })
+
+describe('paused tasks', () => {
+  it('carry who paused them and why, and count as paused, not ready', () => {
+    const id = Number(
+      runPython(
+        db,
+        `b.create_board("parked", "lead")
+t = b.post_task("lead", "Needs a region", board="parked")["task"]["id"]
+b.post_task("lead", "Runnable", board="parked")
+b.pause_task("lead", t, "region disabled")
+print(t)`,
+      ),
+    )
+    const parked = listBoards().find((b) => b.name === 'parked')
+    expect(parked?.counts).toEqual({ open: 1, paused: 1 })
+    const task = boardFeed('parked').tasks.find((t) => t.id === id)
+    expect(task).toMatchObject({
+      status: 'open',
+      pausedBy: 'lead',
+      pauseReason: 'region disabled',
+    })
+    expect(boardFeed('web').tasks.every((t) => t.pausedBy === null)).toBe(true)
+  })
+})

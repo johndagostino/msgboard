@@ -8,7 +8,7 @@ export type BoardSummary = {
   pauseReason: string
   /** Who archived the board; null while it is not archived. */
   archivedBy: string | null
-  counts: Partial<Record<TaskStatus | 'blocked', number>>
+  counts: Partial<Record<TaskStatus | 'blocked' | 'paused', number>>
   lastPostId: number
   lastActivityAt: number | null
 }
@@ -51,6 +51,9 @@ export type TaskSummary = {
   specs: Array<string>
   result: string | null
   spawnedFrom: number | null
+  /** Who parked the task; null unless it is open and paused. */
+  pausedBy: string | null
+  pauseReason: string
   dependsOn: Array<number>
   /** Unmet dependencies as labels: `#3` or `#5:api-ready`. */
   waitsOn: Array<string>

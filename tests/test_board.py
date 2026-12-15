@@ -1876,3 +1876,226 @@ def test_archive_refuses_main_unknown_and_busy_boards(board: Board) -> None:
     board.claim("w1", t["id"])
     with pytest.raises(BoardError, match="in flight"):
         board.archive_board("lead", "busy")
+
+
+# --- pausing one task (parking) ---------------------------------------------
+
+
+def test_release_with_pause_parks_the_task_so_claim_next_skips_it(
+    board: Board,
+) -> None:
+    blocked = board.post_task("lead", "needs a region", priority=5)["task"]
+    other = board.post_task("lead", "something else")["task"]
+    board.claim("w", blocked["id"])
+
+    parked = board.release("w", blocked["id"], "region disabled", pause=True)
+
+    assert parked["status"] == "open"
+    assert parked["claimed_by"] is None
+    assert parked["ready"] is False
+    assert parked["paused"] is True
+    assert parked["pause"]["paused_by"] == "w"
+    assert parked["pause"]["reason"] == "region disabled"
+    nxt = board.claim_next("w")
+    assert nxt is not None and nxt["task"]["id"] == other["id"]
+    last = board.get_task(blocked["id"])["posts"][-1]
+    assert last["kind"] == "paused"
+    assert last["body"] == "released and paused by w: region disabled"
+
+
+def test_release_without_pause_still_hands_the_task_straight_back(
+    board: Board,
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+    board.release("w", t["id"], "blocked")
+
+    again = board.claim_next("w")
+    assert again is not None and again["task"]["id"] == t["id"]
+
+
+def test_pause_task_on_open_task_and_resume(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+
+    paused = board.pause_task("lead", t["id"], "waiting on John")
+    assert paused["paused"] is True and paused["ready"] is False
+    assert board.claim_next("w") is None
+    with pytest.raises(BoardError, match="paused by lead: waiting on John"):
+        board.claim("w", t["id"])
+
+    resumed = board.resume_task("lead", t["id"], "region enabled")
+    assert resumed["paused"] is False and resumed["pause"] is None
+    assert resumed["ready"] is True
+    assert [p["kind"] for p in board.get_task(t["id"])["posts"]][-2:] == [
+        "paused",
+        "resumed",
+    ]
+    nxt = board.claim_next("w")
+    assert nxt is not None and nxt["task"]["id"] == t["id"]
+
+
+def test_pause_task_needs_a_reason(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    with pytest.raises(BoardError, match="needs a reason"):
+        board.pause_task("lead", t["id"], "  ")
+
+
+def test_pausing_twice_keeps_the_first_pause_and_resume_is_idempotent(
+    board: Board,
+) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.pause_task("lead", t["id"], "first")
+    again = board.pause_task("other", t["id"], "second")
+    assert again["pause"]["paused_by"] == "lead"
+    assert again["pause"]["reason"] == "first"
+
+    board.resume_task("lead", t["id"])
+    board.resume_task("lead", t["id"])
+    kinds = [p["kind"] for p in board.get_task(t["id"])["posts"]]
+    assert kinds.count("paused") == 1 and kinds.count("resumed") == 1
+
+
+def test_pause_task_on_a_claimed_task_only_by_its_holder(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+
+    with pytest.raises(BoardError, match="claimed by w; only they"):
+        board.pause_task("lead", t["id"], "hold")
+
+    parked = board.pause_task("w", t["id"], "hold")
+    assert parked["status"] == "open" and parked["paused"] is True
+
+
+@pytest.mark.parametrize("finish", ["done", "abandoned", "review"])
+def test_pause_task_refuses_finished_and_review_tasks(
+    board: Board, finish: str
+) -> None:
+    t = board.post_task("lead", "x", needs_review=finish == "review")["task"]
+    board.claim("w", t["id"])
+    if finish == "abandoned":
+        board.abandon("w", t["id"], "no")
+    else:
+        board.complete("w", t["id"], "ok")
+
+    with pytest.raises(BoardError, match="only open or claimed"):
+        board.pause_task("lead", t["id"], "hold")
+
+
+def test_release_with_pause_refused_for_a_review(board: Board) -> None:
+    t = board.post_task("lead", "x", needs_review=True)["task"]
+    board.claim("author", t["id"])
+    board.complete("author", t["id"], "v1")
+    board.claim_next("rev", role="review")
+
+    with pytest.raises(BoardError, match="in review"):
+        board.release("rev", t["id"], "later", pause=True)
+
+
+def test_force_claim_resumes_a_paused_task(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.pause_task("lead", t["id"], "hold")
+
+    claimed = board.claim("w", t["id"], force=True)
+
+    assert claimed["task"]["status"] == "claimed"
+    assert claimed["task"]["paused"] is False
+    last = board.get_task(t["id"])["posts"][-1]
+    assert last["body"] == "w claimed task (forced past a pause by lead)"
+
+
+def test_paused_dependency_keeps_dependents_blocked_without_a_decision_note(
+    board: Board,
+) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", depends_on=["a"])["task"]
+
+    board.pause_task("lead", a["id"], "hold")
+
+    assert board.get_task(b["id"])["task"]["ready"] is False
+    assert [p["kind"] for p in board.get_task(b["id"])["posts"]] == ["task"]
+    assert board.claim_next("w") is None
+
+
+def test_completing_or_abandoning_a_paused_task_clears_the_pause(
+    board: Board,
+) -> None:
+    a = board.post_task("lead", "a")["task"]
+    b = board.post_task("lead", "b")["task"]
+    board.pause_task("lead", a["id"], "hold")
+    board.pause_task("lead", b["id"], "hold")
+
+    done = board.complete("lead", a["id"], "did it anyway")
+    gone = board.abandon("lead", b["id"], "obsolete")
+
+    assert done["paused"] is False and gone["paused"] is False
+
+
+def test_list_boards_counts_paused_tasks_and_list_tasks_sorts_them_last(
+    board: Board,
+) -> None:
+    parked = board.post_task("lead", "parked", priority=9)["task"]
+    ready = board.post_task("lead", "ready")["task"]
+    board.pause_task("lead", parked["id"], "hold")
+
+    (main,) = board.list_boards()
+    assert main["paused_tasks"] == 1 and main["open"] == 2
+    assert [t["id"] for t in board.list_tasks()] == [ready["id"], parked["id"]]
+
+
+def test_reopen_brings_an_abandoned_task_back(board: Board) -> None:
+    a = board.post_task("lead", "a", key="a")["task"]
+    b = board.post_task("lead", "b", depends_on=["a"])["task"]
+    board.abandon("lead", a["id"], "parked")
+
+    reopened = board.reopen("lead", a["id"], "should still happen")
+
+    assert reopened["status"] == "open" and reopened["ready"] is True
+    assert reopened["result"] is None and reopened["paused"] is False
+    assert reopened["dependents"] == [b["id"]]
+    last = board.get_task(a["id"])["posts"][-1]
+    assert last["kind"] == "reopened"
+    assert last["body"] == "reopened by lead: should still happen"
+    note = board.get_task(b["id"])["posts"][-1]
+    assert note["kind"] == "blocked"
+    assert note["body"] == (
+        f"dependency #{a['id']} (a) reopened: should still happen - waiting on it again"
+    )
+
+
+def test_reopen_paused_parks_it(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.abandon("lead", t["id"], "parked")
+
+    reopened = board.reopen("lead", t["id"], "waiting on region", pause=True)
+
+    assert reopened["status"] == "open" and reopened["paused"] is True
+    assert reopened["pause"]["reason"] == "waiting on region"
+    assert board.claim_next("w") is None
+
+
+@pytest.mark.parametrize("status", ["open", "done"])
+def test_reopen_refuses_tasks_that_are_not_abandoned(board: Board, status: str) -> None:
+    t = board.post_task("lead", "x")["task"]
+    if status == "done":
+        board.complete("lead", t["id"], "ok")
+    with pytest.raises(BoardError, match="only abandoned tasks"):
+        board.reopen("lead", t["id"], "why")
+
+
+def test_task_pause_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    Board(db).close()
+    raw = sqlite3.connect(db)
+    for col in ("paused_at", "paused_by", "pause_reason"):
+        raw.execute(f"ALTER TABLE tasks DROP COLUMN {col}")
+    raw.execute(
+        "INSERT INTO tasks (title, created_by, created_at, updated_at) "
+        "VALUES ('old', 'x', 1, 1)"
+    )
+    raw.commit()
+    raw.close()
+
+    b = Board(db)
+    (task,) = b.list_tasks()
+    assert task["paused"] is False and task["ready"] is True
+    assert b.pause_task("lead", task["id"], "hold")["paused"] is True

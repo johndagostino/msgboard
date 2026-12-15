@@ -47,6 +47,7 @@ WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed", "drained"
 # Waits that exist to find claimable work end early when the board is paused.
 WAIT_STOPS_ON_PAUSE: frozenset[str] = frozenset({"any_ready", "ready", "claimable"})
 MAX_WAIT_SECONDS: float = 600.0
+CLEAR_PAUSE: str = "paused_at = NULL, paused_by = NULL, pause_reason = NULL"
 MIN_POLL_SECONDS: float = 0.01
 WAIT_RENEW_EVERY_S: float = 30.0
 
@@ -74,7 +75,10 @@ CREATE TABLE IF NOT EXISTS {name} (
     needs_review  INTEGER NOT NULL DEFAULT 0,
     reviewer      TEXT,
     reviewed_by   TEXT,
-    spawned_from  INTEGER
+    spawned_from  INTEGER,
+    paused_at     REAL,
+    paused_by     TEXT,
+    pause_reason  TEXT
 );
 """
 TASK_COLUMNS: tuple[str, ...] = (
@@ -97,6 +101,9 @@ TASK_COLUMNS: tuple[str, ...] = (
     "reviewer",
     "reviewed_by",
     "spawned_from",
+    "paused_at",
+    "paused_by",
+    "pause_reason",
 )
 TASKS_STATUS_INDEX: str = "CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status)"
 
@@ -212,6 +219,8 @@ class Task:
     signal_deps: list[dict[str, Any]] = field(default_factory=list)
     spawned_from: int | None = field(default=None)
     follow_ups: list[int] = field(default_factory=list)
+    paused: bool = field(default=False)
+    pause: dict[str, Any] | None = field(default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -373,8 +382,15 @@ class Board:
                     conn.execute(f"ALTER TABLE boards ADD COLUMN {col} {kind}")
             if not self._allows_review(conn):
                 self._rebuild_tasks(conn)
-            if "spawned_from" not in self._columns("tasks"):
-                conn.execute("ALTER TABLE tasks ADD COLUMN spawned_from INTEGER")
+            task_cols = self._columns("tasks")
+            for col, kind in (
+                ("spawned_from", "INTEGER"),
+                ("paused_at", "REAL"),
+                ("paused_by", "TEXT"),
+                ("pause_reason", "TEXT"),
+            ):
+                if col not in task_cols:
+                    conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {kind}")
             for stmt in BOARD_INDEXES.strip().splitlines():
                 conn.execute(stmt)
             conn.execute(
@@ -529,6 +545,15 @@ class Board:
             for d in sig_rows
             if not d["satisfied"]
         ]
+        pause = (
+            None
+            if row["paused_at"] is None
+            else {
+                "paused_at": row["paused_at"],
+                "paused_by": row["paused_by"],
+                "reason": row["pause_reason"] or "",
+            }
+        )
         return Task(
             id=row["id"],
             title=row["title"],
@@ -549,7 +574,7 @@ class Board:
             depends_on=[d["id"] for d in deps],
             dependents=dependents,
             blocked_by=blocked_by,
-            ready=row["status"] == "open" and not blocked_by,
+            ready=row["status"] == "open" and not blocked_by and pause is None,
             needs_review=bool(row["needs_review"]),
             reviewer=row["reviewer"],
             reviewed_by=row["reviewed_by"],
@@ -565,6 +590,8 @@ class Board:
             ],
             spawned_from=row["spawned_from"],
             follow_ups=follow_ups,
+            paused=pause is not None,
+            pause=pause,
         )
 
     @staticmethod
@@ -1156,6 +1183,7 @@ class Board:
                 "COALESCE(SUM(t.status = 'review'), 0) AS review, "
                 "COALESCE(SUM(t.status = 'done'), 0) AS done, "
                 "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned, "
+                "COALESCE(SUM(t.paused_at IS NOT NULL), 0) AS paused_tasks, "
                 "COALESCE(SUM(t.status IN ('claimed', 'review')), 0) AS in_flight "
                 "FROM boards b LEFT JOIN tasks t ON t.board = b.name "
                 "GROUP BY b.name ORDER BY b.name"
@@ -1296,7 +1324,9 @@ class Board:
             order = "priority DESC, id"
         else:
             order = (
-                "CASE status WHEN 'claimed' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, "
+                "CASE WHEN status = 'claimed' THEN 0 "
+                "WHEN status = 'open' AND paused_at IS NULL THEN 1 "
+                "WHEN status = 'open' THEN 2 ELSE 3 END, "
                 "priority DESC, id"
             )
         clause = f"WHERE {' AND '.join(where)} " if where else ""
@@ -1354,6 +1384,11 @@ class Board:
             held = task.status == "claimed" and task.claimed_by == agent
             if not held:
                 self._refuse_if_paused(conn, task.board)
+            if task.pause is not None and not force:
+                raise BoardError(
+                    f"{self._task_paused_message(task)}; resume_task it first, "
+                    "or pass force=True to claim it anyway (that resumes it)"
+                )
             if blockers and not force and not held:
                 raise BoardError(
                     f"task {task_id} is blocked by {blockers}; "
@@ -1362,10 +1397,12 @@ class Board:
             note = f"{agent} claimed task"
             if blockers and force:
                 note += f" (forced past unfinished dependencies {blockers})"
+            if task.pause is not None:
+                note += f" (forced past a pause by {task.pause['paused_by']})"
             now = self._now()
             conn.execute(
                 "UPDATE tasks SET status = 'claimed', claimed_by = ?, "
-                "lease_expires = ?, updated_at = ? WHERE id = ?",
+                f"lease_expires = ?, {CLEAR_PAUSE}, updated_at = ? WHERE id = ?",
                 (agent, now + self.lease_seconds, now, task_id),
             )
             self._add_post(conn, task_id, agent, "claim", note, task.board)
@@ -1541,7 +1578,8 @@ class Board:
             now = self._now()
             conn.execute(
                 "UPDATE tasks SET status = ?, claimed_by = ?, lease_expires = NULL, "
-                "reviewer = NULL, result = ?, updated_at = ? WHERE id = ?",
+                f"reviewer = NULL, result = ?, {CLEAR_PAUSE}, updated_at = ? "
+                "WHERE id = ?",
                 (status, agent if status == "done" else None, text, now, task_id),
             )
             self._add_post(conn, task_id, agent, kind, text, task.board)
@@ -1705,8 +1743,8 @@ class Board:
                 raise BoardError(f"task {task_id} is claimed by {task.claimed_by}")
             conn.execute(
                 "UPDATE tasks SET status = 'review', claimed_by = ?, "
-                "lease_expires = NULL, reviewer = NULL, result = ?, updated_at = ? "
-                "WHERE id = ?",
+                "lease_expires = NULL, reviewer = NULL, result = ?, "
+                f"{CLEAR_PAUSE}, updated_at = ? WHERE id = ?",
                 (agent, result, self._now(), task_id),
             )
             self._add_post(conn, task_id, agent, "review_requested", result, task.board)
@@ -1773,13 +1811,41 @@ class Board:
             )
             return self._get(conn, task_id).to_dict()
 
-    def release(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
-        """Give a task back to the board so another agent can pick it up."""
+    def release(
+        self, agent: str, task_id: int, reason: str, pause: bool = False
+    ) -> dict[str, Any]:
+        """Give a task back to the board so another agent can pick it up.
+
+        ``pause=True`` parks it instead: it goes back to open but paused, so
+        claim_next hands it to nobody until someone calls resume_task. Use it
+        when the task is blocked on something no agent can do (a person must
+        act first); ``reason`` becomes the pause reason.
+        """
         with self._tx() as conn:
             self._expire_leases(conn)
             task = self._get(conn, task_id)
             if not self._holds(task, agent):
                 raise BoardError(f"you do not hold task {task_id}")
+            if pause and task.status == "review":
+                raise BoardError(
+                    f"task {task_id} is in review; release it without pause"
+                )
+            if pause:
+                conn.execute(
+                    "UPDATE tasks SET status = 'open', claimed_by = NULL, "
+                    "lease_expires = NULL, paused_at = ?, paused_by = ?, "
+                    "pause_reason = ?, updated_at = ? WHERE id = ?",
+                    (self._now(), agent, reason, self._now(), task_id),
+                )
+                self._add_post(
+                    conn,
+                    task_id,
+                    agent,
+                    "paused",
+                    f"released and paused by {agent}: {reason}",
+                    task.board,
+                )
+                return self._get(conn, task_id).to_dict()
             if task.status == "review":
                 # Back to the review queue for another reviewer.
                 conn.execute(
@@ -1798,6 +1864,134 @@ class Board:
 
     def abandon(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
         return self._finish(agent, task_id, "abandoned", "abandon", reason)
+
+    @staticmethod
+    def _task_paused_message(task: Task) -> str:
+        pause = task.pause or {}
+        why = f": {pause['reason']}" if pause.get("reason") else ""
+        return f"task {task.id} is paused by {pause.get('paused_by')}{why}"
+
+    def pause_task(self, agent: str, task_id: int, reason: str) -> dict[str, Any]:
+        """Hold a task back: it stays open but is not ready, so claim_next
+        skips it and claim refuses it without force. For work that is waiting
+        on something outside the board (a person, another team, a release).
+
+        An open task can be paused by anyone. A claimed task only by the agent
+        holding it, which releases it (same as release(pause=True)). Pausing a
+        paused task keeps the original pause.
+        """
+        if not reason.strip():
+            raise BoardError("pause_task needs a reason: what it is waiting on")
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+        if task.status == "claimed":
+            if task.claimed_by != agent:
+                raise BoardError(
+                    f"task {task_id} is claimed by {task.claimed_by}; only they "
+                    "can pause it (release_task with pause=true)"
+                )
+            return self.release(agent, task_id, reason, pause=True)
+        if task.status != "open":
+            raise BoardError(
+                f"task {task_id} is {task.status}; only open or claimed tasks "
+                "can be paused"
+            )
+        with self._tx() as conn:
+            task = self._get(conn, task_id)
+            if task.status != "open":
+                raise BoardError(
+                    f"task {task_id} became {task.status} while pausing; try again"
+                )
+            if task.pause is None:
+                now = self._now()
+                conn.execute(
+                    "UPDATE tasks SET paused_at = ?, paused_by = ?, "
+                    "pause_reason = ?, updated_at = ? WHERE id = ?",
+                    (now, agent, reason, now, task_id),
+                )
+                self._add_post(
+                    conn,
+                    task_id,
+                    agent,
+                    "paused",
+                    f"paused by {agent}: {reason}",
+                    task.board,
+                )
+            return self._get(conn, task_id).to_dict()
+
+    def resume_task(self, agent: str, task_id: int, note: str = "") -> dict[str, Any]:
+        """Lift a task's pause so it can be claimed again. Resuming a task
+        that is not paused changes nothing."""
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+            if task.pause is not None:
+                conn.execute(
+                    f"UPDATE tasks SET {CLEAR_PAUSE}, updated_at = ? WHERE id = ?",
+                    (self._now(), task_id),
+                )
+                text = f"resumed by {agent}"
+                if note:
+                    text += f": {note}"
+                self._add_post(conn, task_id, agent, "resumed", text, task.board)
+            return self._get(conn, task_id).to_dict()
+
+    def reopen(
+        self, agent: str, task_id: int, reason: str, pause: bool = False
+    ) -> dict[str, Any]:
+        """Bring an abandoned task back to open, keeping its id, history and
+        dependency links. ``pause=True`` reopens it paused, with ``reason`` as
+        the pause reason. Dependents waiting on it hear that it is back."""
+        if not reason.strip():
+            raise BoardError("reopen_task needs a reason")
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+            if task.status != "abandoned":
+                raise BoardError(
+                    f"task {task_id} is {task.status}; only abandoned tasks can "
+                    "be reopened"
+                )
+            now = self._now()
+            conn.execute(
+                "UPDATE tasks SET status = 'open', claimed_by = NULL, "
+                "lease_expires = NULL, reviewer = NULL, result = NULL, "
+                "paused_at = ?, paused_by = ?, pause_reason = ?, updated_at = ? "
+                "WHERE id = ?",
+                (
+                    now if pause else None,
+                    agent if pause else None,
+                    reason if pause else None,
+                    now,
+                    task_id,
+                ),
+            )
+            state = "reopened paused" if pause else "reopened"
+            self._add_post(
+                conn,
+                task_id,
+                agent,
+                "reopened",
+                f"{state} by {agent}: {reason}",
+                task.board,
+            )
+            label = task.key or task.title
+            for dep_id in task.dependents:
+                if self._blocked_by_task(conn, dep_id, task_id):
+                    self._add_post(
+                        conn,
+                        dep_id,
+                        "board",
+                        "blocked",
+                        f"dependency #{task_id} ({label}) {state}: {reason} "
+                        "- waiting on it again",
+                        task.board,
+                    )
+            return self._get(conn, task_id).to_dict()
 
     def _wait_probe(
         self, agent: str, task_id: int | None, board: str, until: str
