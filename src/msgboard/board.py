@@ -37,17 +37,23 @@ PLAN_FIELDS: frozenset[str] = frozenset(
 PLAN_FIELDS_LIST: str = ", ".join(sorted(PLAN_FIELDS))
 CLAIM_ROLES: frozenset[str] = frozenset({"work", "review"})
 # Kinds agents may give their own posts; other kinds are written by the board.
+# An 'answer' on a task that is awaiting input also clears the request.
 POST_KINDS: frozenset[str] = frozenset(
-    {"note", "finding", "question", "blocker", "decision"}
+    {"note", "finding", "question", "blocker", "decision", "answer"}
 )
+# Post kinds that make up a task's input requests and their answers.
+INPUT_KINDS: tuple[str, ...] = ("input_requested", "answer")
 WAIT_TASK_STATES: frozenset[str] = frozenset(
-    {"done", "ready", "claimable", "changed", "signal"}
+    {"done", "ready", "claimable", "changed", "signal", "answered"}
 )
 WAIT_BOARD_STATES: frozenset[str] = frozenset({"any_ready", "changed", "drained"})
 # Waits that exist to find claimable work end early when the board is paused.
 WAIT_STOPS_ON_PAUSE: frozenset[str] = frozenset({"any_ready", "ready", "claimable"})
 MAX_WAIT_SECONDS: float = 600.0
 CLEAR_PAUSE: str = "paused_at = NULL, paused_by = NULL, pause_reason = NULL"
+CLEAR_INPUT: str = (
+    "input_requested_at = NULL, input_requested_by = NULL, input_question = NULL"
+)
 MIN_POLL_SECONDS: float = 0.01
 WAIT_RENEW_EVERY_S: float = 30.0
 
@@ -78,7 +84,10 @@ CREATE TABLE IF NOT EXISTS {name} (
     spawned_from  INTEGER,
     paused_at     REAL,
     paused_by     TEXT,
-    pause_reason  TEXT
+    pause_reason  TEXT,
+    input_requested_at REAL,
+    input_requested_by TEXT,
+    input_question     TEXT
 );
 """
 TASK_COLUMNS: tuple[str, ...] = (
@@ -104,6 +113,9 @@ TASK_COLUMNS: tuple[str, ...] = (
     "paused_at",
     "paused_by",
     "pause_reason",
+    "input_requested_at",
+    "input_requested_by",
+    "input_question",
 )
 TASKS_STATUS_INDEX: str = "CREATE INDEX IF NOT EXISTS tasks_status ON tasks (status)"
 
@@ -221,6 +233,8 @@ class Task:
     follow_ups: list[int] = field(default_factory=list)
     paused: bool = field(default=False)
     pause: dict[str, Any] | None = field(default=None)
+    awaiting_input: bool = field(default=False)
+    input_request: dict[str, Any] | None = field(default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -388,6 +402,9 @@ class Board:
                 ("paused_at", "REAL"),
                 ("paused_by", "TEXT"),
                 ("pause_reason", "TEXT"),
+                ("input_requested_at", "REAL"),
+                ("input_requested_by", "TEXT"),
+                ("input_question", "TEXT"),
             ):
                 if col not in task_cols:
                     conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {kind}")
@@ -554,6 +571,15 @@ class Board:
                 "reason": row["pause_reason"] or "",
             }
         )
+        input_request = (
+            None
+            if row["input_requested_at"] is None
+            else {
+                "requested_by": row["input_requested_by"],
+                "requested_at": row["input_requested_at"],
+                "question": row["input_question"] or "",
+            }
+        )
         return Task(
             id=row["id"],
             title=row["title"],
@@ -574,7 +600,10 @@ class Board:
             depends_on=[d["id"] for d in deps],
             dependents=dependents,
             blocked_by=blocked_by,
-            ready=row["status"] == "open" and not blocked_by and pause is None,
+            ready=row["status"] == "open"
+            and not blocked_by
+            and pause is None
+            and input_request is None,
             needs_review=bool(row["needs_review"]),
             reviewer=row["reviewer"],
             reviewed_by=row["reviewed_by"],
@@ -592,6 +621,8 @@ class Board:
             follow_ups=follow_ups,
             paused=pause is not None,
             pause=pause,
+            awaiting_input=input_request is not None,
+            input_request=input_request,
         )
 
     @staticmethod
@@ -947,6 +978,38 @@ class Board:
             for r in rows
         ]
 
+    @staticmethod
+    def _input_thread(conn: sqlite3.Connection, task_id: int) -> list[dict[str, Any]]:
+        """Every input request made on a task and every answer, oldest first,
+        so whoever claims it gets the answers even if they were not the one
+        who asked."""
+        marks = ", ".join("?" for _ in INPUT_KINDS)
+        rows = conn.execute(
+            "SELECT kind, author, body, created_at FROM posts "
+            f"WHERE task_id = ? AND kind IN ({marks}) ORDER BY id",
+            (task_id, *INPUT_KINDS),
+        ).fetchall()
+        return [
+            {
+                "kind": r["kind"],
+                "author": r["author"],
+                "body": r["body"],
+                "at": r["created_at"],
+            }
+            for r in rows
+        ]
+
+    @staticmethod
+    def _latest_answer(conn: sqlite3.Connection, task_id: int) -> dict[str, Any] | None:
+        row = conn.execute(
+            "SELECT author, body, created_at FROM posts WHERE task_id = ? "
+            "AND kind = 'answer' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {"author": row["author"], "body": row["body"], "at": row["created_at"]}
+
     # ---- public API -------------------------------------------------------
 
     def create_board(
@@ -1184,6 +1247,8 @@ class Board:
                 "COALESCE(SUM(t.status = 'done'), 0) AS done, "
                 "COALESCE(SUM(t.status = 'abandoned'), 0) AS abandoned, "
                 "COALESCE(SUM(t.paused_at IS NOT NULL), 0) AS paused_tasks, "
+                "COALESCE(SUM(t.input_requested_at IS NOT NULL), 0) "
+                "AS awaiting_input, "
                 "COALESCE(SUM(t.status IN ('claimed', 'review')), 0) AS in_flight "
                 "FROM boards b LEFT JOIN tasks t ON t.board = b.name "
                 "GROUP BY b.name ORDER BY b.name"
@@ -1412,6 +1477,7 @@ class Board:
                 "lease_seconds": self.lease_seconds,
                 "dependencies": self._dependencies(conn, task_id),
                 "review_notes": self._review_notes(conn, task_id),
+                "input_thread": self._input_thread(conn, task_id),
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
@@ -1502,6 +1568,7 @@ class Board:
                 "lease_seconds": self.lease_seconds,
                 "dependencies": self._dependencies(conn, task_id),
                 "review_notes": self._review_notes(conn, task_id),
+                "input_thread": self._input_thread(conn, task_id),
                 "overlapping_tasks": self._live_overlaps(
                     conn, task.paths, task_id, task.board
                 ),
@@ -1529,20 +1596,75 @@ class Board:
             self._expire_leases(conn)
             self._touch_agent(conn, agent)
             renewed: float | None = None
+            answered = False
             if task_id is not None:
                 task = self._get(conn, task_id)
                 board = task.board
                 if self._holds(task, agent):
                     renewed = self._renew(conn, task_id)
+                if kind == "answer" and task.input_request is not None:
+                    conn.execute(
+                        f"UPDATE tasks SET {CLEAR_INPUT}, updated_at = ? WHERE id = ?",
+                        (self._now(), task_id),
+                    )
+                    answered = True
             else:
                 self._require_board(conn, board)
             post_id = self._add_post(conn, task_id, agent, kind, body, board)
         result: dict[str, Any] = {"post_id": post_id, "board": board}
+        if answered:
+            result["answered"] = True
         if renewed is not None:
             result["lease_expires_in_s"] = self.lease_seconds
         elif task_id is not None:
             result["note"] = "you do not hold this task's lease; nothing renewed"
         return result
+
+    def request_input(self, agent: str, task_id: int, question: str) -> dict[str, Any]:
+        """Flag a task as waiting for a person's feedback or more information.
+
+        Posts the question as an 'input_requested' post. While the request is
+        open the task carries ``input_request`` and, if it is open, is not
+        ready, so claim_next skips it. An 'answer' post (from reply, or post
+        with kind='answer') clears the request. Asking again while a request
+        is open replaces the question. Renews the asker's lease if they hold
+        the task.
+        """
+        if not question.strip():
+            raise BoardError("request_input needs a question saying what you need")
+        with self._tx() as conn:
+            self._expire_leases(conn)
+            self._touch_agent(conn, agent)
+            task = self._get(conn, task_id)
+            if task.status in ("done", "abandoned"):
+                raise BoardError(
+                    f"task {task_id} is {task.status}; reopen it or post a "
+                    "new task before asking for input"
+                )
+            if self._holds(task, agent):
+                self._renew(conn, task_id)
+            now = self._now()
+            conn.execute(
+                "UPDATE tasks SET input_requested_at = ?, input_requested_by = ?, "
+                "input_question = ?, updated_at = ? WHERE id = ?",
+                (now, agent, question, now, task_id),
+            )
+            self._add_post(
+                conn, task_id, agent, "input_requested", question, task.board
+            )
+            return self._get(conn, task_id).to_dict()
+
+    def reply(self, author: str, task_id: int, body: str) -> dict[str, Any]:
+        """Reply on a task's thread, as a person would from the web UI. While
+        the task is awaiting input the reply is an 'answer' and clears the
+        request; otherwise it is a plain note."""
+        if not body.strip():
+            raise BoardError("a reply needs a body")
+        with self._tx() as conn:
+            task = self._get(conn, task_id)
+        kind = "answer" if task.input_request is not None else "note"
+        posted = self.post(author, body, task_id, kind=kind)
+        return {**posted, "kind": kind, "task": self.get_task(task_id)["task"]}
 
     def heartbeat(self, agent: str, task_id: int) -> dict[str, Any]:
         with self._tx() as conn:
@@ -1578,7 +1700,8 @@ class Board:
             now = self._now()
             conn.execute(
                 "UPDATE tasks SET status = ?, claimed_by = ?, lease_expires = NULL, "
-                f"reviewer = NULL, result = ?, {CLEAR_PAUSE}, updated_at = ? "
+                f"reviewer = NULL, result = ?, {CLEAR_PAUSE}, {CLEAR_INPUT}, "
+                "updated_at = ? "
                 "WHERE id = ?",
                 (status, agent if status == "done" else None, text, now, task_id),
             )
@@ -2022,6 +2145,10 @@ class Board:
             ).fetchone()[0]
             return max_id, None, paused
 
+    def _answer_for(self, task_id: int) -> dict[str, Any] | None:
+        with self._tx() as conn:
+            return self._latest_answer(conn, task_id)
+
     def _pause_note(self, conn: sqlite3.Connection, board: str) -> str | None:
         pause = self._pause(conn, board)
         return None if pause is None else self._paused_message(board, pause)
@@ -2125,6 +2252,8 @@ class Board:
                 and task.status in ("done", "abandoned")
             ):
                 goal = f"raise {signal!r}" if until == "signal" else f"be {until}"
+                if until == "answered":
+                    goal = "be answered"
                 note = f"task {task_id} is {task.status}; it will never {goal}"
             now = self._now()
             elapsed = now - start
@@ -2135,6 +2264,8 @@ class Board:
                     "waited_s": round(elapsed, 3),
                     "task": task.to_dict() if task is not None else None,
                 }
+                if satisfied and until == "answered" and task_id is not None:
+                    result["answer"] = self._answer_for(task_id)
                 if paused is not None:
                     result["paused"] = True
                 if note is not None:
@@ -2175,6 +2306,11 @@ class Board:
             return task.status == "done" or any(
                 s["name"] == signal for s in task.signals
             )
+        if until == "answered":
+            return task.input_request is None and task.status not in (
+                "done",
+                "abandoned",
+            )
         # claimable: probing expired lapsed leases, which reopens them.
         return task.ready or (task.status == "claimed" and task.claimed_by == agent)
 
@@ -2194,7 +2330,8 @@ class Board:
 
         Task states: done | ready (open and unblocked) | claimable (ready, or
         its lease lapsed) | changed (updated or posted on) | signal (the task
-        raised ``signal``, or is done). Board states:
+        raised ``signal``, or is done) | answered (no input request is open;
+        the result carries the latest ``answer``). Board states:
         any_ready (claim_next would hand this agent a task) | changed (any new
         post) | drained (nothing claimed or in review). Waits for claimable
         work (any_ready, ready, claimable) end early if the board is paused. Returns {"satisfied", "waited_s", "task"}. Renews the leases

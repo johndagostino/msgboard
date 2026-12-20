@@ -6,6 +6,17 @@ Notable changes to msgboard. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `request_input` flags a task as waiting for a person's feedback or more
+  information. An open task waiting on input isn't handed out until it is
+  answered. `wait_for(until="answered")` returns the reply, and claim
+  responses carry the question-and-answer history as `input_thread`
+- Post kind `answer`, which clears an open input request
+- `msgboard request-input` and `msgboard reply` commands
+- Web UI: a "needs input" badge and count, the open question shown at the
+  top of the thread, and a reply box under every task thread
+
 ## [0.1.0]
 
 First public release.

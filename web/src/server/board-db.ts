@@ -186,6 +186,7 @@ function toTask(r: Row, g: Graph, stats: Map<number, ReplyStats>): TaskSummary {
     ...blockedSignals.map(([i, s]): [number, string] => [i, `#${i}:${s}`]),
   ].sort((a, b) => a[0] - b[0])
   const s = stats.get(id)
+  const live = status !== 'done' && status !== 'abandoned'
   return {
     id,
     board: String(r.board ?? 'main'),
@@ -215,6 +216,15 @@ function toTask(r: Row, g: Graph, stats: Map<number, ReplyStats>): TaskSummary {
       status === 'open' && r.paused_at != null
         ? String(r.pause_reason ?? '')
         : '',
+    // SELECT * rows from databases older than input requests lack the columns.
+    inputRequestedBy:
+      live && r.input_requested_at != null
+        ? String(r.input_requested_by ?? '?')
+        : null,
+    inputQuestion:
+      live && r.input_requested_at != null
+        ? String(r.input_question ?? '')
+        : '',
     dependsOn: [...new Set(g.deps.get(id) ?? [])],
     waitsOn: status === 'open' ? waits.map(([, label]) => label) : [],
     signals: g.raised.get(id) ?? [],
@@ -233,6 +243,7 @@ export function listBoards(): Array<BoardSummary> {
     pausedBy: null,
     pauseReason: '',
     archivedBy: null,
+    needsInput: 0,
     counts: {},
     lastPostId: 0,
     lastActivityAt: null,
@@ -259,12 +270,16 @@ export function listBoards(): Array<BoardSummary> {
       r.status === 'open' &&
       ((g.blocked.get(id)?.length ?? 0) > 0 ||
         (g.blockedSignals.get(id)?.length ?? 0) > 0)
+    const awaitingInput = r.input_requested_at != null
+    if (awaitingInput) b.needsInput += 1
     const isPaused = r.status === 'open' && r.paused_at != null
     const label = isPaused
       ? 'paused'
       : isBlocked
         ? 'blocked'
         : (String(r.status) as TaskStatus)
+    // An open task awaiting input is not ready; needsInput counts it.
+    if (label === 'open' && awaitingInput) continue
     b.counts[label] = (b.counts[label] ?? 0) + 1
   }
   for (const r of all(

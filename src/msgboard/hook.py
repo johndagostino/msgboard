@@ -41,7 +41,7 @@ MAX_IDENTITIES: int = 500
 MAX_BODY: int = 160
 MAX_LINES: int = 20
 # Kinds that ask the reader to act; shown first and in capitals.
-URGENT_KINDS: tuple[str, ...] = ("blocker", "question")
+URGENT_KINDS: tuple[str, ...] = ("blocker", "question", "input_requested", "answer")
 _MSGBOARD_TOOL = re.compile(r"^mcp__(?:.+_)?msgboard__[a-z_]+$")
 # `msgboard call <tool> '<json>'`, or a shell wrapper such as `mb <tool> '<json>'`.
 _CLI_CALL = re.compile(r"(?:\bmsgboard\s+call|\bmb)\s+([a-z_]+)\s+'([^']*)'")

@@ -4,6 +4,7 @@ import {
   Archive,
   ChevronDown,
   Hash,
+  MessageCircleQuestion,
   Monitor,
   Moon,
   Pause,
@@ -163,6 +164,15 @@ export function Sidebar({
                     <Pause className="size-3.5 shrink-0 text-red-300" />
                   )}
                   <span className="ml-auto flex items-center gap-1">
+                    {b.needsInput > 0 && (
+                      <span
+                        className="flex items-center gap-0.5 rounded-full bg-orange-500 px-1.5 text-[11px] font-bold text-white"
+                        title={`${b.needsInput} task(s) need your input`}
+                      >
+                        <MessageCircleQuestion className="size-3" />
+                        {b.needsInput}
+                      </span>
+                    )}
                     {live > 0 && (
                       <span
                         className={cn(

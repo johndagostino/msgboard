@@ -12,6 +12,8 @@ import type {
   BoardArchiveResult,
   NewTask,
   PostTaskResult,
+  TaskReply,
+  TaskReplyResult,
 } from '../lib/types.ts'
 
 function cliCommand(): [string, Array<string>] {
@@ -70,4 +72,26 @@ export async function setArchivedViaCli(
   ])
   if (!err) return { ok: true }
   return { ok: false, error: (stderr || err.message).trim() }
+}
+
+/**
+ * Reply on a task's thread via `msgboard reply`. While the task is awaiting
+ * input the board records the reply as an answer and clears the request.
+ */
+export async function replyViaCli(reply: TaskReply): Promise<TaskReplyResult> {
+  const { err, stdout, stderr } = await runCli(
+    ['reply', String(reply.taskId), '-', '--as', reply.author],
+    reply.body,
+  )
+  try {
+    const out = JSON.parse(stdout) as
+      { error: string } | { kind: 'answer' | 'note'; post_id: number }
+    if ('error' in out) return { ok: false, error: out.error }
+    return { ok: true, kind: out.kind, postId: out.post_id }
+  } catch {
+    return {
+      ok: false,
+      error: (stderr || err?.message || 'msgboard reply failed').trim(),
+    }
+  }
 }

@@ -8,6 +8,8 @@ export type BoardSummary = {
   pauseReason: string
   /** Who archived the board; null while it is not archived. */
   archivedBy: string | null
+  /** Tasks waiting on a person's answer to an input request. */
+  needsInput: number
   counts: Partial<Record<TaskStatus | 'blocked' | 'paused', number>>
   lastPostId: number
   lastActivityAt: number | null
@@ -54,6 +56,9 @@ export type TaskSummary = {
   /** Who parked the task; null unless it is open and paused. */
   pausedBy: string | null
   pauseReason: string
+  /** Who asked for a person's input; null unless a request is open. */
+  inputRequestedBy: string | null
+  inputQuestion: string
   dependsOn: Array<number>
   /** Unmet dependencies as labels: `#3` or `#5:api-ready`. */
   waitsOn: Array<string>
@@ -117,3 +122,13 @@ export type BoardArchiveChange = {
 }
 
 export type BoardArchiveResult = { ok: true } | { ok: false; error: string }
+
+export type TaskReply = {
+  taskId: number
+  author: string
+  body: string
+}
+
+export type TaskReplyResult =
+  | { ok: true; kind: 'answer' | 'note'; postId: number }
+  | { ok: false; error: string }

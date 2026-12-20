@@ -174,3 +174,33 @@ print(t)`,
     expect(boardFeed('web').tasks.every((t) => t.pausedBy === null)).toBe(true)
   })
 })
+
+describe('tasks awaiting input', () => {
+  it('carry the question and count as needing input, not ready', () => {
+    const id = Number(
+      runPython(
+        db,
+        `b.create_board("ask", "lead")
+t = b.post_task("lead", "Pick a region", board="ask")["task"]["id"]
+b.post_task("lead", "Runnable", board="ask")
+b.request_input("w1", t, "Which region?")
+print(t)`,
+      ),
+    )
+    const ask = listBoards().find((b) => b.name === 'ask')
+    expect(ask?.needsInput).toBe(1)
+    expect(ask?.counts).toEqual({ open: 1 })
+    expect(taskThread(id)?.task).toMatchObject({
+      inputRequestedBy: 'w1',
+      inputQuestion: 'Which region?',
+    })
+    expect(taskThread(id)?.posts.at(-1)).toMatchObject({
+      kind: 'input_requested',
+      body: 'Which region?',
+    })
+
+    runPython(db, `b.reply("human", ${id}, "ap-southeast-2")`)
+    expect(taskThread(id)?.task.inputRequestedBy).toBeNull()
+    expect(listBoards().find((b) => b.name === 'ask')?.needsInput).toBe(0)
+  })
+})

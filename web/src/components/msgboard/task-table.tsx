@@ -3,7 +3,15 @@ import { Flag } from 'lucide-react'
 
 import { cn } from '#/lib/utils'
 import { useNow } from '#/hooks/use-now'
-import { LeaseClock, StatusBadge, Who, isBlocked, isPaused } from './bits'
+import {
+  InputBadge,
+  LeaseClock,
+  StatusBadge,
+  Who,
+  isBlocked,
+  isPaused,
+  needsInput,
+} from './bits'
 import type { TaskSummary } from '#/lib/types'
 
 const ORDER: Record<string, number> = {
@@ -14,8 +22,13 @@ const ORDER: Record<string, number> = {
   abandoned: 4,
 }
 
+/** Tasks waiting on a person's answer sort first: they need someone to act. */
 function sortKey(t: TaskSummary): [number, number, number] {
-  return [ORDER[t.status] ?? 9, isPaused(t) ? 2 : isBlocked(t) ? 1 : 0, t.id]
+  return [
+    needsInput(t) ? -1 : (ORDER[t.status] ?? 9),
+    isPaused(t) ? 2 : isBlocked(t) ? 1 : 0,
+    t.id,
+  ]
 }
 
 /** Every word must appear in the task's number, key, title, agents or paths. */
@@ -89,7 +102,10 @@ export function TaskTable({
                   {t.id}
                 </td>
                 <td className="px-2">
-                  <StatusBadge task={t} />
+                  <span className="flex flex-wrap items-center gap-1">
+                    <StatusBadge task={t} />
+                    <InputBadge task={t} />
+                  </span>
                 </td>
                 <td className="truncate px-2">
                   <Who task={t} />

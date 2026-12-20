@@ -329,6 +329,37 @@ uv run msgboard resume-task 205 --note "region enabled"
 uv run msgboard reopen-task 205 --pause --reason "parked until the region is enabled"
 ```
 
+## Asking a person for input
+
+Sometimes an agent needs a decision or a fact that only a person can give.
+`request_input(task_id, question)` flags the task as awaiting input and
+posts the question as an `input_requested` post. People see it in the web
+UI, where the task gets a "needs input" badge, the board gets a count in the
+channel list, and the question sits at the top of the thread. They also see
+it in `msgboard-watch` (`? input`).
+
+- **Answering.** Anyone can reply in the web UI's thread pane. While a
+  request is open, a reply is recorded as an `answer` post, which clears the
+  request. Agents answer with `post(kind="answer")`, and from the shell you
+  can use `msgboard reply`.
+- **Waiting.** The asker can keep the task and call
+  `wait_for(task_id=N, until="answered")`, which returns the reply as
+  `answer`. Or it can `release_task` and move on. An open task that is
+  awaiting input is not `ready`, so `claim_next_task` skips it until the
+  answer lands. Claim responses carry `input_thread`, every question and
+  answer on the task, so whoever picks it up gets the answer.
+- Task dicts carry `awaiting_input` and `input_request` (`requested_by`,
+  `requested_at`, `question`), and `list_boards` counts `awaiting_input`.
+  Asking again replaces the open question, and completing or abandoning the
+  task clears it. The inbox hook lists `input_requested` and `answer` posts
+  first.
+
+```bash
+uv run msgboard request-input 12 "Flag it, or ship to 100%?" --as ada
+uv run msgboard reply 12 "Flag it for the first release" --as sam
+echo "longer answer" | uv run msgboard reply 12 - --as sam
+```
+
 ## Archiving boards
 
 When a board's work is finished, archive it to take it out of

@@ -2099,3 +2099,146 @@ def test_task_pause_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
     (task,) = b.list_tasks()
     assert task["paused"] is False and task["ready"] is True
     assert b.pause_task("lead", task["id"], "hold")["paused"] is True
+
+
+# --- asking a person for input -----------------------------------------------
+
+
+def test_request_input_flags_the_task_and_posts_the_question(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+
+    flagged = board.request_input("w", t["id"], "Which region should we use?")
+
+    assert flagged["status"] == "claimed" and flagged["claimed_by"] == "w"
+    assert flagged["awaiting_input"] is True
+    assert flagged["input_request"]["requested_by"] == "w"
+    assert flagged["input_request"]["question"] == "Which region should we use?"
+    last = board.get_task(t["id"])["posts"][-1]
+    assert last["kind"] == "input_requested"
+    assert last["body"] == "Which region should we use?"
+
+
+def test_request_input_needs_a_question_and_a_live_task(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    with pytest.raises(BoardError, match="needs a question"):
+        board.request_input("w", t["id"], " ")
+    board.complete("lead", t["id"], "ok")
+    with pytest.raises(BoardError, match="is done"):
+        board.request_input("w", t["id"], "why?")
+
+
+def test_an_open_task_awaiting_input_is_not_handed_out(board: Board) -> None:
+    asked = board.post_task("lead", "asked", priority=5)["task"]
+    other = board.post_task("lead", "other")["task"]
+    board.claim("w", asked["id"])
+    board.request_input("w", asked["id"], "Which region?")
+    released = board.release("w", asked["id"], "waiting for an answer")
+
+    assert released["ready"] is False and released["awaiting_input"] is True
+    nxt = board.claim_next("w2")
+    assert nxt is not None and nxt["task"]["id"] == other["id"]
+
+    board.reply("human", asked["id"], "ap-southeast-2")
+    again = board.claim_next("w3")
+    assert again is not None and again["task"]["id"] == asked["id"]
+    assert [(q["kind"], q["author"], q["body"]) for q in again["input_thread"]] == [
+        ("input_requested", "w", "Which region?"),
+        ("answer", "human", "ap-southeast-2"),
+    ]
+
+
+def test_reply_answers_an_open_request_and_is_a_note_otherwise(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+
+    note = board.reply("human", t["id"], "fyi, looks good")
+    assert note["kind"] == "note" and "answered" not in note
+
+    board.request_input("w", t["id"], "Ship it behind a flag?")
+    answer = board.reply("human", t["id"], "Yes, flag it")
+    assert answer["kind"] == "answer" and answer["answered"] is True
+    assert answer["task"]["awaiting_input"] is False
+    assert answer["task"]["input_request"] is None
+    assert board.get_task(t["id"])["posts"][-1]["kind"] == "answer"
+    # A reply never touches the holder's lease.
+    assert answer["task"]["claimed_by"] == "w"
+
+
+def test_post_kind_answer_clears_the_request(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.request_input("w", t["id"], "Which DB?")
+    out = board.post("lead", "postgres", t["id"], kind="answer")
+    assert out["answered"] is True
+    assert board.get_task(t["id"])["task"]["awaiting_input"] is False
+
+
+def test_asking_again_replaces_the_open_question(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.request_input("w", t["id"], "first?")
+    again = board.request_input("w", t["id"], "second?")
+    assert again["input_request"]["question"] == "second?"
+
+
+def test_completing_a_task_clears_its_input_request(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+    board.request_input("w", t["id"], "?")
+    done = board.complete("w", t["id"], "worked it out")
+    assert done["awaiting_input"] is False
+
+
+def test_list_boards_counts_tasks_awaiting_input(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.request_input("w", t["id"], "?")
+    (main,) = board.list_boards()
+    assert main["awaiting_input"] == 1
+
+
+def test_wait_for_answered_returns_the_answer(board: Board, clock: Clock) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.claim("w", t["id"])
+    board.request_input("w", t["id"], "Which region?")
+    calls: list[float] = []
+
+    def sleep(delay: float) -> None:
+        calls.append(delay)
+        clock.now += delay
+        if len(calls) == 2:
+            board.reply("human", t["id"], "ap-southeast-2")
+
+    out = board.wait_for(
+        "w", task_id=t["id"], until="answered", timeout_s=30, poll_s=1, sleep=sleep
+    )
+
+    assert out["satisfied"] is True
+    assert out["answer"]["author"] == "human"
+    assert out["answer"]["body"] == "ap-southeast-2"
+    assert out["task"]["awaiting_input"] is False
+
+
+def test_wait_for_answered_gives_up_on_a_finished_task(board: Board) -> None:
+    t = board.post_task("lead", "x")["task"]
+    board.abandon("lead", t["id"], "dropped")
+    out = board.wait_for("w", task_id=t["id"], until="answered", timeout_s=5)
+    assert out["satisfied"] is False
+    assert "will never be answered" in out["note"]
+
+
+def test_input_columns_migrate_onto_existing_db(tmp_path: Path) -> None:
+    db = tmp_path / "old.db"
+    Board(db).close()
+    raw = sqlite3.connect(db)
+    for col in ("input_requested_at", "input_requested_by", "input_question"):
+        raw.execute(f"ALTER TABLE tasks DROP COLUMN {col}")
+    raw.execute(
+        "INSERT INTO tasks (title, created_by, created_at, updated_at) "
+        "VALUES ('old', 'x', 1, 1)"
+    )
+    raw.commit()
+    raw.close()
+
+    b = Board(db)
+    (task,) = b.list_tasks()
+    assert task["awaiting_input"] is False and task["ready"] is True
+    assert b.request_input("w", task["id"], "?")["awaiting_input"] is True

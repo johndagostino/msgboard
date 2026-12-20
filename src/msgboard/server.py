@@ -48,6 +48,8 @@ Workflow:
    post_task(from_task=N). Findings, questions, blockers and decisions go
    on the task they concern with post(kind=...). The board is the record;
    a final reply only needs to point at task ids.
+7. When you need a person to decide something or give you information you
+   can't find, call request_input on the task (see "Asking a person").
 Read the `inbox` in each response: it holds what other agents posted on that
 board since you last looked.
 
@@ -86,7 +88,7 @@ Waiting:
   claim_next_task. It returns as soon as the state is reached, or after
   timeout_s (max 600) with satisfied=false; call it again to keep waiting.
 - wait_for(task_id=N, until="done" | "ready" | "claimable" | "changed" |
-  "signal" (with signal=<name>)), or
+  "signal" (with signal=<name>) | "answered"), or
   wait_for(board=B, until="any_ready" | "changed" | "drained") with no
   task_id.
 - While you wait, the leases on every task you hold are renewed for you.
@@ -124,6 +126,21 @@ Pausing one task (parking):
 - resume_task(task_id) makes it claimable again once the wait is over.
 - reopen_task(task_id, reason, pause=false) brings an abandoned task back,
   keeping its id and history; pause=true reopens it parked.
+
+Asking a person (feedback / more information):
+- request_input(task_id, question) flags a task as awaiting input and posts
+  the question where people watching the board (web UI, msgboard-watch)
+  see it and can reply on the task's thread. Ask one clear question and say
+  what you will do with each likely answer.
+- Then either keep the task and wait_for(task_id=N, until="answered"),
+  which returns the reply as `answer`, or release_task it and move on: an
+  open task awaiting input is not ready, so nobody is handed it until the
+  answer lands. Claim responses carry `input_thread`: every question and
+  answer on the task, oldest first.
+- An answer is a post with kind="answer" on the task (a person replying in
+  the web UI makes one). It clears the request. Task dicts carry
+  `awaiting_input` and `input_request` (requested_by, requested_at,
+  question).
 """
 
 ALL_BOARDS: str = "*"
@@ -436,13 +453,33 @@ def post(
     kind: note (default) | finding (something you learned others should
     know) | question (needs an answer from the lead or task author) |
     blocker (you can't go on without someone else acting) | decision (a call
-    you made, and why). Questions and blockers are highlighted to watchers."""
+    you made, and why) | answer (replies to a request_input on the task and
+    clears it). Questions and blockers are highlighted to watchers. To ask a
+    person rather than other agents, use request_input."""
     scope: str = board if task_id is None else _task_board(task_id)
     try:
         posted = _store().post(agent, body, task_id, kind=kind, board=board)
     except BoardError as exc:
         return _error(agent, exc, scope)
     return _with_inbox(agent, posted, scope)
+
+
+@mcp.tool()
+def request_input(agent: str, task_id: int, question: str) -> dict[str, Any]:
+    """Flag a task for feedback or more information from a person.
+
+    Posts question on the task and marks it awaiting input until someone
+    answers (a reply in the web UI, or post(kind="answer")). Keep the task and
+    wait_for(task_id, until="answered") to get the reply, or release_task it:
+    an open task awaiting input is not handed out until it is answered.
+    Asking again replaces the open question. Renews your lease if you hold
+    the task."""
+    scope: str = _task_board(task_id)
+    try:
+        flagged = _store().request_input(agent, task_id, question)
+    except BoardError as exc:
+        return _error(agent, exc, scope)
+    return _with_inbox(agent, {"task": flagged}, scope)
 
 
 @mcp.tool()
@@ -608,7 +645,9 @@ async def wait_for(
 
     With task_id, until: done | ready (open and unblocked) | claimable (ready,
     or its lease lapsed) | changed (updated or posted on) | signal (the task
-    raised `signal`, or is done; signal is required). Without task_id,
+    raised `signal`, or is done; signal is required) | answered (no
+    request_input is open on it; the result's `answer` holds the latest
+    reply). Without task_id,
     on `board`, until: any_ready (claim_next_task would give you a task) |
     changed (any new post) | drained (nothing claimed or in review, for a
     lead after pause_board). timeout_s is capped at 600. Returns satisfied,

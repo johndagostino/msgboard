@@ -56,6 +56,8 @@ KIND_STYLES: dict[str, str] = {
     "decision": "blue",
     "question": "bold black on yellow",
     "blocker": "bold white on red",
+    "input_requested": "bold black on yellow",
+    "answer": "bold green",
 }
 AUTHOR_COLORS: list[str] = [
     "cyan",
@@ -87,6 +89,8 @@ class TaskView:
     spawned_from: int | None = None
     # (paused_by, reason) while the task is parked.
     pause: tuple[str, str] | None = None
+    # (requested_by, question) while the task waits for a person's input.
+    input_request: tuple[str, str] | None = None
 
     @property
     def blocked(self) -> bool:
@@ -103,7 +107,12 @@ class TaskView:
 
     @property
     def ready(self) -> bool:
-        return self.status == "open" and not self.blocked and self.pause is None
+        return (
+            self.status == "open"
+            and not self.blocked
+            and self.pause is None
+            and self.input_request is None
+        )
 
     @property
     def sort_key(self) -> tuple[int, int, int]:
@@ -239,6 +248,12 @@ def snapshot(
                     if "paused_at" in task_cols and r["paused_at"] is not None
                     else None
                 ),
+                input_request=(
+                    (r["input_requested_by"] or "?", r["input_question"] or "")
+                    if "input_requested_at" in task_cols
+                    and r["input_requested_at"] is not None
+                    else None
+                ),
             )
         )
 
@@ -323,6 +338,8 @@ def author_style(name: str) -> str:
 
 
 def _status_cell(t: TaskView) -> Text:
+    if t.input_request is not None:
+        return Text("? input", style="bold black on yellow")
     if t.status == "claimed":
         return Text("● claimed", style="bold yellow")
     if t.status == "review":
@@ -347,6 +364,9 @@ def _lease_cell(t: TaskView) -> Text:
 
 
 def _who_cell(t: TaskView) -> Text:
+    if t.input_request is not None:
+        by, question = t.input_request
+        return Text.assemble((by, author_style(by)), (f": {question}", "yellow"))
     if t.pause is not None and t.status == "open":
         by, reason = t.pause
         return Text(f"{by}: {reason}" if reason else f"by {by}", "yellow")

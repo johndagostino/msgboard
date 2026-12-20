@@ -8,6 +8,7 @@ import {
   CircleDot,
   Eye,
   Lock,
+  MessageCircleQuestion,
   Pause,
   XCircle,
 } from 'lucide-react'
@@ -77,6 +78,8 @@ const KIND_CLASSES: Record<string, string> = {
   decision: 'bg-indigo-50 text-indigo-700 ring-indigo-200',
   question: 'bg-yellow-200 text-yellow-900 ring-yellow-300',
   blocker: 'bg-red-600 text-white ring-red-700',
+  input_requested: 'bg-orange-500 text-white ring-orange-600',
+  answer: 'bg-green-100 text-green-800 ring-green-200',
 }
 
 export function KindBadge({ kind }: { kind: string }) {
@@ -99,6 +102,32 @@ export function isBlocked(t: TaskSummary): boolean {
 
 export function isPaused(t: TaskSummary): boolean {
   return t.status === 'open' && t.pausedBy != null
+}
+
+export function needsInput(t: TaskSummary): boolean {
+  return t.inputRequestedBy != null
+}
+
+/** Shown next to the status while an agent waits on a person's answer. */
+export function InputBadge({
+  task,
+  className,
+}: {
+  task: TaskSummary
+  className?: string
+}) {
+  if (!needsInput(task)) return null
+  return (
+    <span
+      className={cn(
+        'inline-flex items-center gap-1 rounded-full bg-orange-500 px-2 py-0.5 text-[11px] font-bold whitespace-nowrap text-white ring-1 ring-orange-600 ring-inset',
+        className,
+      )}
+      title={`${task.inputRequestedBy} asks: ${task.inputQuestion}`}
+    >
+      <MessageCircleQuestion className="size-3" /> needs input
+    </span>
+  )
 }
 
 export function StatusBadge({
@@ -155,6 +184,8 @@ export function StatusBadge({
         <Lock className="size-3" /> blocked
       </span>
     )
+  // InputBadge says what an open task waiting on a person is; it isn't ready.
+  if (task.status === 'open' && needsInput(task)) return null
   if (task.status === 'open')
     return (
       <span

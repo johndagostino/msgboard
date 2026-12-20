@@ -8,8 +8,8 @@ import {
   searchTasks,
   taskThread,
 } from './board-db'
-import { postTaskViaCli, setArchivedViaCli } from './post-task'
-import type { BoardArchiveChange, NewTask } from '#/lib/types'
+import { postTaskViaCli, replyViaCli, setArchivedViaCli } from './post-task'
+import type { BoardArchiveChange, NewTask, TaskReply } from '#/lib/types'
 
 export const getOverview = createServerFn({ method: 'GET' }).handler(() => ({
   dbPath: dbPath(),
@@ -50,3 +50,14 @@ export const setBoardArchived = createServerFn({ method: 'POST' })
     return { board: input.board, archived: Boolean(input.archived), author }
   })
   .handler(({ data }) => setArchivedViaCli(data))
+
+export const replyToTask = createServerFn({ method: 'POST' })
+  .validator((input: TaskReply): TaskReply => {
+    const body = input.body.trim()
+    const author = input.author.trim()
+    if (!Number.isInteger(input.taskId)) throw new Error('bad task id')
+    if (!body) throw new Error('reply is empty')
+    if (!author) throw new Error('author is required')
+    return { taskId: input.taskId, author, body }
+  })
+  .handler(({ data }) => replyViaCli(data))

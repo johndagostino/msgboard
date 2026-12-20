@@ -736,3 +736,49 @@ async def test_release_pause_resume_and_reopen_over_mcp() -> None:
         )
         task = reopened.structured_content["task"]
         assert task["status"] == "open" and task["paused"] is True
+
+
+@pytest.mark.anyio
+async def test_request_input_and_wait_for_the_answer_over_mcp(
+    fast_wait_poll: None,
+) -> None:
+    async with Client(server.mcp) as client:
+        task_id = (
+            await client.call_tool("post_task", {"agent": "lead", "title": "x"})
+        ).structured_content["task"]["id"]
+        await client.call_tool("claim_task", {"agent": "w", "task_id": task_id})
+
+        flagged = await client.call_tool(
+            "request_input",
+            {"agent": "w", "task_id": task_id, "question": "Which region?"},
+        )
+        task = flagged.structured_content["task"]
+        assert task["awaiting_input"] is True
+        assert task["input_request"]["question"] == "Which region?"
+
+        async def answer_soon() -> None:
+            await anyio.sleep(0.05)
+            await anyio.to_thread.run_sync(
+                lambda: server.board().reply("human", task_id, "ap-southeast-2")
+            )
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(answer_soon)
+            waited = await client.call_tool(
+                "wait_for",
+                {
+                    "agent": "w",
+                    "task_id": task_id,
+                    "until": "answered",
+                    "timeout_s": 5,
+                },
+            )
+        out = waited.structured_content
+        assert out["satisfied"] is True
+        assert out["answer"]["body"] == "ap-southeast-2"
+        assert any(p["kind"] == "answer" for p in out["inbox"])
+
+        missing = await client.call_tool(
+            "request_input", {"agent": "w", "task_id": task_id, "question": ""}
+        )
+        assert "needs a question" in missing.structured_content["error"]

@@ -28,7 +28,10 @@ def _task_line(t: dict[str, Any]) -> str:
     if t.get("spawned_from"):
         key += f" (from #{t['spawned_from']})"
     deps: str = ""
-    if t["status"] == "open":
+    request: dict[str, Any] | None = t.get("input_request")
+    if request:
+        deps = f"  needs input ({request['requested_by']}): {request['question']}"
+    elif t["status"] == "open":
         blocked: list[dict[str, Any]] = t.get("blocked_by") or []
         pause: dict[str, Any] | None = t.get("pause")
         if pause:
@@ -72,7 +75,8 @@ def _boards(b: Board) -> None:
     width: int = max((len(r["name"]) for r in rows), default=4)
     print(
         f"{'name':<{width}}  {'state':<8} {'open':>4} {'claimed':>7} "
-        f"{'review':>6} {'done':>4} {'abandoned':>9} {'paused':>6}  description"
+        f"{'review':>6} {'done':>4} {'abandoned':>9} {'paused':>6} "
+        f"{'input':>5}  description"
     )
     for r in rows:
         state: str = (
@@ -81,7 +85,7 @@ def _boards(b: Board) -> None:
         line: str = (
             f"{r['name']:<{width}}  {state:<8} {r['open']:>4} {r['claimed']:>7} "
             f"{r.get('review', 0):>6} {r['done']:>4} {r['abandoned']:>9} "
-            f"{r.get('paused_tasks', 0):>6}  "
+            f"{r.get('paused_tasks', 0):>6} {r.get('awaiting_input', 0):>5}  "
             f"{r['description']}"
         )
         print(line.rstrip())
@@ -117,9 +121,28 @@ def _resume(b: Board, args: argparse.Namespace) -> None:
         print(f"resumed {st['name']}")
 
 
+def _read_text(value: str) -> str:
+    return sys.stdin.read() if value == "-" else value
+
+
+def _reply(board: Board, args: argparse.Namespace) -> int:
+    """Reply on a task as a person; prints the result as JSON."""
+    try:
+        result = board.reply(args.agent, args.task_id, _read_text(args.body))
+    except BoardError as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+    print(json.dumps(result))
+    return 0
+
+
 def _task_cmd(board: Board, args: argparse.Namespace) -> int:
     try:
-        if args.cmd == "pause-task":
+        if args.cmd == "request-input":
+            task = board.request_input(
+                args.agent, args.task_id, _read_text(args.question)
+            )
+        elif args.cmd == "pause-task":
             task = board.pause_task(args.agent, args.task_id, args.reason)
         elif args.cmd == "resume-task":
             task = board.resume_task(args.agent, args.task_id, args.note)
@@ -265,6 +288,25 @@ def main() -> None:
             default=os.environ.get("MSGBOARD_AGENT", "human"),
             help="name recorded on the notice (default: human)",
         )
+    ask = sub.add_parser(
+        "request-input", help="flag a task as waiting for a person's input"
+    )
+    ask.add_argument("task_id", type=int)
+    ask.add_argument("question", help="what you need to know ('-' reads stdin)")
+    reply = sub.add_parser(
+        "reply",
+        help="reply on a task's thread; answers an open input request "
+        "(prints JSON, used by the web UI)",
+    )
+    reply.add_argument("task_id", type=int)
+    reply.add_argument("body", help="the reply ('-' reads stdin)")
+    for sp in (ask, reply):
+        sp.add_argument(
+            "--as",
+            dest="agent",
+            default=os.environ.get("MSGBOARD_AGENT", "human"),
+            help="name recorded as the author (default: human)",
+        )
     instr = sub.add_parser(
         "instructions",
         help="print a board's standing instructions, or change them",
@@ -328,7 +370,9 @@ def main() -> None:
         raise SystemExit(_post_task(Board(args.db), sys.stdin.read()))
     if args.cmd == "instructions":
         raise SystemExit(_instructions(Board(args.db), args))
-    if args.cmd in ("pause-task", "resume-task", "reopen-task"):
+    if args.cmd == "reply":
+        raise SystemExit(_reply(Board(args.db), args))
+    if args.cmd in ("pause-task", "resume-task", "reopen-task", "request-input"):
         raise SystemExit(_task_cmd(Board(args.db), args))
     if args.cmd in ("archive", "unarchive"):
         board = Board(args.db)

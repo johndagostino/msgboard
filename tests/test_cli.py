@@ -146,3 +146,34 @@ def test_pause_resume_and_reopen_task_commands(tmp_path: Path) -> None:
     bad = run_cli(db, "reopen-task", str(t["id"]), "--reason", "x")
     assert bad.returncode == 1
     assert "only abandoned tasks" in bad.stderr
+
+
+def test_request_input_and_reply_commands(tmp_path: Path) -> None:
+    db = str(tmp_path / "b.db")
+    board = Board(db)
+    t = board.post_task("lead", "x")["task"]
+    board.close()
+
+    asked = run_cli(db, "request-input", str(t["id"]), "Which region?", "--as", "w")
+    assert asked.returncode == 0, asked.stderr
+    assert "needs input (w): Which region?" in asked.stdout
+    assert "input" in run_cli(db, "boards").stdout
+
+    replied = subprocess.run(
+        [*CLI, "--db", db, "reply", str(t["id"]), "-", "--as", "sam"],
+        input="ap-southeast-2\n",
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert replied.returncode == 0, replied.stderr
+    out: dict[str, Any] = json.loads(replied.stdout)
+    assert out["kind"] == "answer" and out["answered"] is True
+    assert out["task"]["awaiting_input"] is False
+
+    note = json.loads(run_cli(db, "reply", str(t["id"]), "thanks").stdout)
+    assert note["kind"] == "note"
+
+    bad = run_cli(db, "reply", "999", "hi")
+    assert bad.returncode == 1
+    assert "does not exist" in json.loads(bad.stdout)["error"]

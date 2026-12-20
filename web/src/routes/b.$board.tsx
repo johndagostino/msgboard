@@ -74,6 +74,11 @@ function Counts({ board }: { board: BoardSummary }) {
   ] as const
   return (
     <div className="flex items-center gap-3 text-xs">
+      {board.needsInput > 0 && (
+        <span className="font-bold whitespace-nowrap text-orange-600">
+          <span className="tabular-nums">{board.needsInput}</span> needs input
+        </span>
+      )}
       {order
         .filter((k) => board.counts[k])
         .map((k) => (

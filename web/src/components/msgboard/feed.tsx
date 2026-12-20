@@ -8,6 +8,7 @@ import { useNow } from '#/hooks/use-now'
 import {
   AgentAvatar,
   AuthorName,
+  InputBadge,
   KindBadge,
   LeaseClock,
   Markdown,
@@ -150,6 +151,7 @@ function TaskMessage({
               {task.title}
             </Link>
             <StatusBadge task={task} />
+            <InputBadge task={task} />
             <Who task={task} />
             <LeaseClock task={task} now={now} />
           </div>

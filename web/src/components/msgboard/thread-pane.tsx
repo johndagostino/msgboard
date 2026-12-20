@@ -1,7 +1,7 @@
 import { Fragment } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { Flag, LocateFixed, X } from 'lucide-react'
+import { Flag, LocateFixed, MessageCircleQuestion, X } from 'lucide-react'
 
 import { threadQuery } from '#/lib/queries'
 import { ago, clockTime, dayKey, fullTime } from '#/lib/format'
@@ -12,6 +12,7 @@ import { Button } from '#/components/ui/button'
 import {
   AgentAvatar,
   AuthorName,
+  InputBadge,
   LeaseClock,
   Markdown,
   PathChips,
@@ -21,6 +22,7 @@ import {
 import { DayDivider, PostMessage, useStickToBottom } from './feed'
 import { isEvent } from './event-row'
 import { useLive } from './live'
+import { ReplyComposer } from './reply-composer'
 import type { ReactNode } from 'react'
 
 const GROUP_WINDOW_S = 300
@@ -159,6 +161,7 @@ export function ThreadPane({
               </div>
               <div className="mt-1.5 flex flex-wrap items-center gap-2">
                 <StatusBadge task={data.task} />
+                <InputBadge task={data.task} />
                 <Who task={data.task} />
                 {data.task.leaseExpires != null && (
                   <span className="text-xs text-muted-foreground">
@@ -171,6 +174,23 @@ export function ThreadPane({
               </div>
               {data.task.body && (
                 <Markdown text={data.task.body} className="mt-2" />
+              )}
+
+              {data.task.inputRequestedBy && (
+                <div className="mt-3 rounded-md border border-orange-300 bg-orange-50 p-2.5">
+                  <div className="flex items-center gap-1.5 text-sm font-bold text-orange-800">
+                    <MessageCircleQuestion className="size-4" />
+                    <AuthorName name={data.task.inputRequestedBy} /> needs your
+                    input
+                  </div>
+                  <Markdown
+                    text={data.task.inputQuestion}
+                    className="mt-1 text-sm"
+                  />
+                  <div className="mt-1 text-xs text-orange-800/80">
+                    Your reply below is sent as the answer.
+                  </div>
+                </div>
               )}
 
               <dl className="mt-3 grid grid-cols-[88px_1fr] gap-x-3 gap-y-1.5 rounded-lg border bg-zinc-50/60 p-3">
@@ -273,6 +293,7 @@ export function ThreadPane({
           </div>
         </div>
       )}
+      {data && <ReplyComposer task={data.task} />}
     </aside>
   )
 }

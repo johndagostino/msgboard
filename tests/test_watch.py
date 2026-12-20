@@ -371,3 +371,19 @@ def test_paused_task_shows_who_parked_it_and_why(tmp_path: Path) -> None:
     out = _text(render(snap, str(db)))
     assert "paused" in out
     assert "lead: region disabled" in out
+
+
+def test_task_awaiting_input_shows_the_question(tmp_path: Path) -> None:
+    db = tmp_path / "b.db"
+    board = Board(db)
+    t = board.post_task("lead", "asks a person")["task"]
+    board.request_input("w", t["id"], "Which region?")
+    board.close()
+
+    snap = snapshot(connect_readonly(db))
+    (view,) = snap.boards[0].tasks
+    assert view.input_request == ("w", "Which region?")
+    assert view.ready is False
+    out = _text(render(snap, str(db)))
+    assert "? input" in out
+    assert "w: Which region?" in out
